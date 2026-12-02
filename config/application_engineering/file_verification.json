@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "record": {
+    "source": "application_engineering",
+    "category": "coding_execution",
+    "data_type": "file_verification",
+    "unit": "record"
+  },
+  "max_diff_characters": 20000,
+  "format_leak": {
+    "patterns": [
+      "^```",
+      "^@@ -[0-9]+(,[0-9]+)? \\+[0-9]+(,[0-9]+)? @@"
+    ],
+    "skip_suffixes": [".md", ".markdown", ".txt"]
+  }
+}
