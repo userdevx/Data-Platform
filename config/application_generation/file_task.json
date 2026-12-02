@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "instructions": [
+    "You are changing exactly one file of an application that DataWorc is building: {file}",
+    "",
+    "Task for this file:",
+    "{task}",
+    "",
+    "Read-only context you may use but must not change: {read_files}",
+    "",
+    "Return the complete new contents of {file}. Do not create, rename or edit any other file."
+  ],
+  "no_read_files_text": "none"
+}

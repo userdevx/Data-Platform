@@ -74,7 +74,12 @@ def relative_file(workspace: Path, file_name: str) -> str:
 
 
 def make_command(*, workspace: Path, model: str, base: str, image: str,
-                 prompt_name: str, files: list[str], container_name: str) -> list[str]:
+                 prompt_name: str, files: list[str], container_name: str,
+                 timeout_seconds: int = 600,
+                 execution_id: str = "",
+                 build_id: str = "",
+                 session_id: str = "",
+                 read_files: list[str] | tuple[str, ...] = ()) -> list[str]:
     if not model or any(ch.isspace() for ch in model) or "/" in model:
         raise ValueError("Model must be an installed Ollama model tag")
     endpoint = urlparse(base)
@@ -85,8 +90,17 @@ def make_command(*, workspace: Path, model: str, base: str, image: str,
         raise ValueError("PoC requires a plain loopback Ollama HTTP endpoint")
     if not image or "," in str(workspace):
         raise ValueError("Container image or workspace path not usable")
+    # Attach supervisor ownership labels to the temporary Podman container
+    label_args: list[str] = []
+    if build_id:
+        label_args.extend(("--label", f"dataworc.build_id={build_id}"))
+    if execution_id:
+        label_args.extend(("--label", f"dataworc.execution_id={execution_id}"))
+    if session_id:
+        label_args.extend(("--label", f"dataworc.session_id={session_id}"))
     args = [
         "podman", "run", "--rm", "--name", container_name,
+        *label_args,
         "--pull=never", "--network=host",
         "--cap-drop=all", "--security-opt=no-new-privileges",
         "--read-only", "--pids-limit=128", "--memory=1536m", "--cpus=2",
@@ -107,8 +121,12 @@ def make_command(*, workspace: Path, model: str, base: str, image: str,
         "--chat-history-file", "/tmp/.aider.chat.history.md",
         "--llm-history-file", "/tmp/.aider.llm.history",
         "--no-pretty", "--no-stream", "--map-tokens", "0",
-        "--timeout", "300", "--edit-format", "whole",
+        "--timeout", str(timeout_seconds), "--edit-format", "whole",
     ]
+    # Read-only context files: Aider may read them but not edit them.
+    # Any change to them is reported as unexpected by the audit below.
+    for file_name in read_files:
+        args.extend(("--read", f"/app/{file_name}"))
     for file_name in files:
         args.extend(("--file", f"/app/{file_name}"))
     return args
@@ -123,8 +141,12 @@ def main() -> int:
     parser.add_argument("--ollama-base", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--file", action="append", dest="files", required=True)
+    parser.add_argument("--read", action="append", dest="read_files", default=[])
     parser.add_argument("--audit", type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--container-name", default="")
+    parser.add_argument("--execution-id", default="")
+    parser.add_argument("--build-id", default="")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -137,12 +159,31 @@ def main() -> int:
     if args.audit.resolve() == workspace or workspace in args.audit.resolve().parents:
         parser.error("Audit must be outside the agent workspace")
     files = [relative_file(workspace, name) for name in args.files]
+    read_files = [relative_file(workspace, name) for name in args.read_files]
+    if set(read_files) & set(files):
+        parser.error("A file cannot be both editable and read-only")
+    for name in read_files:
+        if not (workspace / name).is_file():
+            parser.error(f"Read-only context file does not exist: {name}")
     before = inventory(workspace)
-    container_name = "dataworc-aider-" + uuid4().hex[:12]
+    # Use supervisor-supplied execution_id and container_name when present, or generate defaults
+    execution_id = (args.execution_id or "").strip() or uuid4().hex
+    container_name = (args.container_name or "").strip() or ("dataworc-aider-" + execution_id[:12])
+    # Reject any container name that could target non-ephemeral or persistent containers
+    if (
+        not container_name.startswith("dataworc-aider-")
+        or len(container_name) > 128
+        or not all(ch.isalnum() or ch in "-_" for ch in container_name)
+    ):
+        parser.error("Invalid execution container name")
+    build_id = (args.build_id or "").strip() or os.environ.get("DATAWORC_BUILD_ID", "").strip()
+    session_id = os.environ.get("DATAWORC_BUILD_SESSION_ID", "").strip()
     command = make_command(workspace=workspace, model=args.model,
                            base=args.ollama_base, image=args.image,
                            prompt_name=".dataworc-agent-request.txt", files=files,
-                           container_name=container_name)
+                           container_name=container_name, timeout_seconds=args.seconds,
+                           execution_id=execution_id, build_id=build_id, session_id=session_id,
+                           read_files=read_files)
     if args.dry_run:
         print(json.dumps({"mode": "dry_run", "command": command,
                           "existing_files": sorted(before)}, indent=2))
@@ -164,9 +205,15 @@ def main() -> int:
         parser.error("Temporary Aider config path already exists")
     args.audit.mkdir(parents=True, exist_ok=True)
     config.write_text("{}\n", encoding="utf-8")
-    request.write_text(args.request_file.read_text(encoding="utf-8") +
-                       "\nOnly edit the provided files. Do not request shell commands.\n",
-                       encoding="utf-8")
+    allowed_paths = ", ".join(files)
+    request.write_text(
+        args.request_file.read_text(encoding="utf-8") +
+        f"\nSTRICT FILE RULES: Edit ONLY these exact existing files: {allowed_paths}. "
+        "Do NOT create any new files. Do NOT put markdown headings or prose titles "
+        "above fenced code blocks; precede each fenced code block ONLY with the exact "
+        "target file path. Do not request shell commands.\n",
+        encoding="utf-8",
+    )
     started = time.monotonic()
     previous_sigterm = signal.getsignal(signal.SIGTERM)
 
@@ -250,7 +297,7 @@ def main() -> int:
         config_valid = (
             not config.is_symlink()
             and config.is_file()
-            and config.read_text(encoding="utf-8") == "{}\\n"
+            and config.read_text(encoding="utf-8") == "{}\n"
         )
 
         request.unlink(missing_ok=True)
@@ -261,7 +308,23 @@ def main() -> int:
     edited_targets = [name for name in files if name in changes and
                       (workspace / name).is_file() and
                       (workspace / name).stat().st_size > 0]
+    read_files_unchanged = all(before.get(name) == after.get(name) for name in read_files)
+    # Verify that the ephemeral execution container no longer exists in Podman
+    final_probe = subprocess.run(
+        ["podman", "container", "exists", container_name],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    container_removed = final_probe.returncode == 1
     report = {
+        "build_id": build_id,
+        "execution_id": execution_id,
+        "session_id": session_id,
+        "container_name": container_name,
+        "container_removed": container_removed,
         "coding_agent": "aider", "model": args.model,
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "exit_code": rc, "timed_out": timed_out,
@@ -269,7 +332,13 @@ def main() -> int:
         "unexpected_changes": unexpected,
         "config_integrity": config_valid,
         "edited_target_files": edited_targets,
-        "agent_execution_success": rc == 0 and bool(edited_targets) and not unexpected and config_valid,
+        "read_files": read_files,
+        "read_files_unchanged": read_files_unchanged,
+        "target_hashes": {name: {"before": before.get(name), "after": after.get(name)} for name in files},
+        "agent_execution_success": (
+            rc == 0 and bool(edited_targets) and not unexpected and config_valid and container_removed
+            and read_files_unchanged
+        ),
         "engineering_verified": False,
         "notice": "Application Engineering compile/test/gVisor verification still required",
     }
