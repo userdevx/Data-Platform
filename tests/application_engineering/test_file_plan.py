@@ -114,6 +114,12 @@ def test_invalid_configuration_fails_closed(tmp_path, change):
     [{"task_id": "t", "file": "a.py", "task": "x", "read_files": ["../b.py"]}],
     [{"task_id": "t", "file": "a.py", "task": "x", "read_files": [3]}],
     [{"task_id": "t", "file": "a.py", "task": "x", "read_files": {"b.py": 1}}],
+    [{"task_id": "t", "file": "app/a.py", "task": "x", "read_files": ["app/./a.py"]}],
+    [{"task_id": "t", "file": "app/a.py", "task": "x", "read_files": ["./app/a.py"]}],
+    [{"task_id": "t", "file": "app//a.py", "task": "x"}],
+    [{"task_id": "t", "file": "app/a.py/", "task": "x"}],
+    [{"task_id": "t", "file": " app/a.py", "task": "x"}],
+    [{"task_id": "t", "file": ".", "task": "x"}],
 ])
 def test_invalid_plans_are_refused(store, tasks):
     with pytest.raises(FilePlanError):
@@ -173,7 +179,48 @@ def test_verified_record_without_sandbox_evidence_cannot_advance(store, plan):
                        diff_audit={"passed": True, "after_sha256": AFTER_SHA}, verification=sandbox_proof())
     weak["verification"]["steps"][0]["runtime_kind"] = "podman"
     write_record(store[1], weak, FV)  # outcome claims "verified"; the evidence says otherwise
-    with pytest.raises(rules.PlanTransitionError, match="verification contract"):
+    with pytest.raises(rules.PlanTransitionError, match="does not support its outcome"):
+        plan.conclude_current()
+    assert statuses(plan) == ["current", "pending"]
+
+
+def claimed(store, **changes):
+    """A record built by the real code as verified, then altered as a corrupt writer would."""
+    value = build_value(task_id="t1", file="app/a.py", agent_result={}, settings=FV,
+                        diff_audit={"passed": True, "before_sha256": None, "after_sha256": AFTER_SHA},
+                        verification=sandbox_proof())
+    for key, change in changes.items():
+        value[key] = change(value[key])
+    return write_record(store[1], value, FV)
+
+
+@pytest.mark.parametrize("changes", [
+    {"diff_audit": lambda a: {**a, "passed": False, "reasons": ["unauthorized_changes"]}},
+    {"after_sha256": lambda _: "0" * 64},
+    {"before_sha256": lambda _: "0" * 64},
+])
+def test_verified_claim_without_a_passing_change_audit_cannot_advance(store, plan, changes):
+    """Reviewer case: a record says verified while its own change audit failed."""
+    plan.start_next()
+    claimed(store, **changes)
+    with pytest.raises(rules.PlanTransitionError, match="does not support its outcome"):
+        plan.conclude_current()
+    assert statuses(plan) == ["current", "pending"]
+
+
+def test_replay_refuses_a_transition_backed_by_a_failed_change_audit(store, plan):
+    plan.start_next()
+    bad = claimed(store, diff_audit=lambda a: {**a, "passed": False, "reasons": ["unauthorized_changes"]})
+    forged(store, {"plan_id": "plan-1", "task_id": "t1", "file": "app/a.py", "action": "verified",
+                   "from": "current", "to": "verified", "outcome": "verified", "evidence_record_id": bad["id"]})
+    with pytest.raises(rules.PlanTransitionError, match="does not support its outcome"):
+        plan.state()
+
+
+def test_rejected_claim_must_also_follow_from_its_evidence(store, plan):
+    plan.start_next()
+    claimed(store, outcome=lambda _: "rejected")  # the evidence says verified
+    with pytest.raises(rules.PlanTransitionError, match="does not support its outcome"):
         plan.conclude_current()
     assert statuses(plan) == ["current", "pending"]
 

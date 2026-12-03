@@ -6,9 +6,11 @@ enforces every rule again, so a history that breaks a rule is refused
 rather than trusted. Rules:
   * one task is current at a time, and tasks start in plan order;
   * a task becomes verified only from a file_verification record whose
-    outcome is "verified" and whose evidence meets the verification
-    contract, recorded after the task became current and before the
-    transition that uses it, and never used before;
+    outcome is "verified" and follows from its own evidence (a passing
+    change audit and verification meeting the verification contract),
+    recorded after the task became current and before the transition that
+    uses it, and never used before;
+  * file paths must be canonical relative paths, so one file has one name;
   * "awaiting_verification" never moves the plan;
   * "rejected" keeps the task current until the attempt limit; then the
     task fails, the plan stops, and nothing is discarded;
@@ -84,10 +86,13 @@ class PlanState:
 
 
 def _safe_file(name: Any) -> bool:
-    if not isinstance(name, str) or not name.strip():
+    """A canonical relative path: exactly how PurePosixPath writes it, so
+    "app/./a.py", "./app/a.py" and "app//a.py" are refused, not aliased."""
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
         return False
     path = PurePosixPath(name)
-    return not path.is_absolute() and ".." not in path.parts and "\\" not in name
+    return (str(path) == name and name != "." and not path.is_absolute()
+            and ".." not in path.parts and "\\" not in name)
 
 
 def _read_files(task_id: str, file: str, reads: Any) -> list[str]:
@@ -169,8 +174,8 @@ EvidenceCheck = Callable[[dict[str, Any]], list[str]]
 
 
 def check_evidence(event: dict[str, Any], evidence: Optional[dict[str, Any]], contract: EvidenceCheck) -> None:
-    """A stored transition must point at the file_verification record that justifies it.
-    A "verified" record must also meet the verification contract on its own."""
+    """A stored transition must point at the file_verification record that justifies it,
+    and that record's outcome must follow from its own evidence."""
     expected = EVIDENCE_OUTCOME.get(event.get("action"))
     if expected is None:
         return
@@ -179,9 +184,10 @@ def check_evidence(event: dict[str, Any], evidence: Optional[dict[str, Any]], co
             or event.get("outcome") != expected):
         raise PlanTransitionError(
             f"Transition for {event.get('task_id')} is not backed by its file_verification record.")
-    if expected == OUTCOME_VERIFIED and contract(evidence):
+    reasons = contract(evidence)
+    if reasons:
         raise PlanTransitionError(
-            f"Verification for {event.get('task_id')} does not meet the verification contract.")
+            f"Evidence for {event.get('task_id')} does not support its outcome: {', '.join(reasons)}")
 
 
 def replay(plan: dict[str, Any], events: list[tuple[int, dict[str, Any]]]) -> PlanState:
@@ -220,10 +226,11 @@ def conclude(state: PlanState, evidence_id: int, evidence: dict[str, Any], max_a
     if evidence_id in state.consumed_evidence or task.current_since is None or evidence_id <= task.current_since:
         raise PlanTransitionError("Evidence is older than the current attempt or was already used.")
     outcome = evidence.get("outcome")
+    reasons = contract(evidence)
+    if reasons:
+        raise PlanTransitionError(f"Evidence does not support its outcome: {', '.join(reasons)}")
     common = {"evidence_record_id": evidence_id, "outcome": outcome}
     if outcome == OUTCOME_VERIFIED:
-        if contract(evidence):
-            raise PlanTransitionError("Verification evidence does not meet the verification contract.")
         return _event(state, task, ACCEPT, VERIFIED, **common)
     if outcome == OUTCOME_REJECTED:
         if task.attempts + 1 >= max_attempts:

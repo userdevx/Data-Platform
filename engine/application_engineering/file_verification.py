@@ -84,6 +84,26 @@ def build_value(
     }
 
 
+def evidence_reasons(value: Any, settings: FileVerificationSettings) -> list[str]:
+    """Reasons a stored record's outcome does not follow from its own evidence.
+
+    The outcome is recomputed from the record's change audit and
+    verification; a stored outcome is never trusted on its own. Empty only
+    when the record is consistent."""
+    if not isinstance(value, dict) or not isinstance(value.get("diff_audit"), dict):
+        return ["record_invalid"]
+    audit, verification = value["diff_audit"], value.get("verification")
+    reasons = []
+    if (audit.get("before_sha256") != value.get("before_sha256")
+            or audit.get("after_sha256") != value.get("after_sha256")):
+        reasons.append("hashes_differ_from_change_audit")
+    if outcome(audit, verification, settings) != value.get("outcome"):
+        reasons.append("outcome_does_not_follow_from_evidence")
+    if value.get("outcome") == OUTCOME_VERIFIED:
+        reasons.extend(verification_reasons(verification, value.get("after_sha256"), settings))
+    return reasons
+
+
 def write_record(writer: Any, value: dict[str, Any], settings: FileVerificationSettings) -> Any:
     record = settings.record
     return writer.write(source=record["source"], category=record["category"],

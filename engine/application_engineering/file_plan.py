@@ -15,9 +15,8 @@ from typing import Any, Callable
 from engine.application_engineering import file_plan_state as rules
 from engine.application_engineering.atomic_append import atomic_append
 from engine.application_engineering.file_plan_settings import FilePlanError, load_settings
-from engine.application_engineering.file_verification import matching
+from engine.application_engineering.file_verification import evidence_reasons, matching
 from engine.application_engineering.file_verification_settings import load_settings as load_verification_settings
-from engine.application_engineering.verification_contract import verification_reasons
 
 
 def _is(stored: dict[str, Any], identity: dict[str, str]) -> bool:
@@ -52,7 +51,7 @@ class FilePlan:
         return plan
 
     def _contract(self, evidence: dict[str, Any]) -> list[str]:
-        return verification_reasons(evidence.get("verification"), evidence.get("after_sha256"), self.verification)
+        return evidence_reasons(evidence, self.verification)
 
     def _mine(self, records: list[dict[str, Any]], identity: dict[str, str]) -> list[dict[str, Any]]:
         return [r for r in records if _is(r, identity) and r["value"].get("plan_id") == self.plan_id]
