@@ -12,6 +12,17 @@
       "^```",
       "^@@ -[0-9]+(,[0-9]+)? \\+[0-9]+(,[0-9]+)? @@"
     ],
-    "skip_suffixes": [".md", ".markdown", ".txt"]
+    "skip_suffixes": [
+      ".md",
+      ".markdown",
+      ".txt"
+    ]
+  },
+  "verification": {
+    "runtime_kind": "gvisor",
+    "isolation_class": "kernel_emulation",
+    "required_stages": [
+      "test"
+    ]
   }
 }

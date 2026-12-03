@@ -38,6 +38,6 @@ def run_file_task(
     diff_audit = audit_change(file=file, before=before, after=after,
                               agent_result=agent_result, settings=settings)
     value = build_value(task_id=task_id, file=file, agent_result=agent_result,
-                        diff_audit=diff_audit, repair_history=repair_history)
+                        diff_audit=diff_audit, settings=settings, repair_history=repair_history)
     write_record(writer, value, settings)
     return value

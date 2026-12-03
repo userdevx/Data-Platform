@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -16,6 +15,7 @@ from engine.application_engineering.file_verification import build_value, outcom
 from engine.application_engineering.file_verification_settings import (
     SETTINGS_PATH, FileVerificationError, load_settings,
 )
+from engine.application_engineering.verification_contract import verification_reasons
 from engine.data_engine.record_writer import DataEngineRecordWriter
 from engine.query import QueryService
 from engine.storage.json_backend import LocalJsonStorageBackend
@@ -55,6 +55,9 @@ def test_record_identity_comes_from_configuration():
     lambda d: d.update(schema_version=2), lambda d: d.pop("record"),
     lambda d: d["record"].update(source=" "), lambda d: d.update(max_diff_characters=0),
     lambda d: d["format_leak"].update(patterns=["("]),
+    lambda d: d.pop("verification"), lambda d: d["verification"].update(runtime_kind="none"),
+    lambda d: d["verification"].update(isolation_class="none"),
+    lambda d: d["verification"].update(required_stages=[]),
 ])
 def test_invalid_configuration_fails_closed(tmp_path, change):
     document = json.loads((ROOT / SETTINGS_PATH).read_text())
@@ -115,24 +118,70 @@ def test_hashes_must_agree_with_the_agent_audit():
     assert "hash_mismatch_with_agent_audit" in result["reasons"]
 
 
-def test_diff_is_capped(tmp_path):
+def test_diff_is_capped():
     big = ("x = 1\n" * 20000).encode()
     result = audit(after=big)
     assert result["diff_truncated"] is True
     assert len(result["unified_diff"]) == SETTINGS.max_diff_characters
 
 
+def step(**fields):
+    """One stage result in the shape ApplicationEngineeringRuntime records."""
+    result = {"stage": "test", "execution_id": "x1", "runtime_kind": SETTINGS.runtime_kind,
+              "isolation_class": SETTINGS.isolation_class, "exit_code": 0, "success": True, "timed_out": False}
+    result.update(fields)
+    return result
+
+
+def proof(after=AFTER, **fields):
+    verification = {"passed": True, "verified_sha256": h(after), "steps": [step()]}
+    verification.update(fields)
+    return verification
+
+
+def test_complete_sandbox_evidence_meets_the_contract():
+    assert verification_reasons(proof(), h(AFTER), SETTINGS) == []
+
+
+@pytest.mark.parametrize("verification, reason", [
+    ({"passed": True}, "verification_has_no_steps"),
+    (proof(passed=False), "verification_not_passed"),
+    (proof(verified_sha256="other"), "verification_hash_mismatch"),
+    (proof(steps=[step(runtime_kind="podman")]), "step_0_wrong_isolation"),
+    (proof(steps=[step(isolation_class="host_os")]), "step_0_wrong_isolation"),
+    (proof(steps=[step(exit_code=1)]), "step_0_failed"),
+    (proof(steps=[step(exit_code=True)]), "step_0_failed"),
+    (proof(steps=[step(success=False)]), "step_0_failed"),
+    (proof(steps=[step(timed_out=True)]), "step_0_failed"),
+    (proof(steps=[step(execution_id="")]), "step_0_no_execution_id"),
+    (proof(steps=[step(stage="compile")]), "missing_stage_test"),
+    (proof(steps=["text"]), "step_0_invalid"),
+    ("passed", "verification_invalid"),
+])
+def test_incomplete_evidence_never_verifies(verification, reason):
+    assert reason in verification_reasons(verification, h(AFTER), SETTINGS)
+
+
 @pytest.mark.parametrize("passed, verification, expected", [
     (False, None, "rejected"), (True, None, "awaiting_verification"),
-    (True, {"passed": False}, "rejected"), (True, {"passed": True}, "verified"),
-    (False, {"passed": True}, "rejected"),
+    (True, {"passed": False}, "rejected"), (True, {"passed": True}, "rejected"),
+    (True, proof(), "verified"), (False, proof(), "rejected"),
 ])
 def test_outcome_never_advances_on_failure(passed, verification, expected):
-    assert outcome({"passed": passed}, verification) == expected
+    assert outcome({"passed": passed, "after_sha256": h(AFTER)}, verification, SETTINGS) == expected
+
+
+def test_verified_record_carries_the_contract_check():
+    value = build_value(task_id="t1", file=FILE, agent_result=agent(), diff_audit=audit(),
+                        settings=SETTINGS, verification=proof())
+    assert value["outcome"] == "verified" and value["verification"]["contract_reasons"] == []
+    weak = build_value(task_id="t1", file=FILE, agent_result=agent(), diff_audit=audit(),
+                       settings=SETTINGS, verification={"passed": True})
+    assert weak["outcome"] == "rejected" and weak["verification"]["contract_reasons"]
 
 
 def test_record_value_has_exactly_the_specified_fields():
-    value = build_value(task_id="t1", file=FILE, agent_result=agent(), diff_audit=audit())
+    value = build_value(task_id="t1", file=FILE, agent_result=agent(), diff_audit=audit(), settings=SETTINGS)
     assert set(value) == SPEC_KEYS
     assert value["outcome"] == "awaiting_verification"
     assert value["model_selection"]["model"] == "registered-model"
@@ -141,7 +190,7 @@ def test_record_value_has_exactly_the_specified_fields():
 
 def test_task_id_is_required():
     with pytest.raises(FileVerificationError):
-        build_value(task_id=" ", file=FILE, agent_result=agent(), diff_audit=audit())
+        build_value(task_id=" ", file=FILE, agent_result=agent(), diff_audit=audit(), settings=SETTINGS)
 
 
 def _store(tmp_path):
@@ -151,7 +200,7 @@ def _store(tmp_path):
 
 def test_record_round_trips_through_the_data_engine(tmp_path):
     writer, query = _store(tmp_path)
-    value = build_value(task_id="t1", file=FILE, agent_result=agent(), diff_audit=audit())
+    value = build_value(task_id="t1", file=FILE, agent_result=agent(), diff_audit=audit(), settings=SETTINGS)
     write_record(writer, value, SETTINGS)
     (stored,) = read_back(query, "t1", SETTINGS)
     assert {k: stored[k] for k in ("source", "category", "data_type", "unit")} == SETTINGS.record
