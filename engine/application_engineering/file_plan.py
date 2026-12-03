@@ -45,7 +45,8 @@ class FilePlan:
             reused = sorted(t["task_id"] for t in clean if t["task_id"] in taken)
             if reused:
                 raise FilePlanError(f"Task ids already used in this store: {reused}")
-            return [(plan.settings.plan_record, {"plan_id": plan_id, "tasks": clean})]
+            return [(plan.settings.plan_record,
+                     {"schema_version": rules.PLAN_SCHEMA_VERSION, "plan_id": plan_id, "tasks": clean})]
 
         atomic_append(query, decide)
         return plan
@@ -61,11 +62,12 @@ class FilePlan:
         if len(plans) != 1:
             raise FilePlanError(f"Expected one plan record for {self.plan_id}, found {len(plans)}.")
         by_id = {r.get("id"): r for r in records}
+        planned = rules.initial_state(plans[0]["value"])
         events = [(r["id"], r["value"]) for r in self._mine(records, self.settings.transition_record)]
         for _, event in events:
             stored = by_id.get(event.get("evidence_record_id"))
             evidence = stored.get("value") if isinstance(stored, dict) and _is(stored, self.verification.record) else None
-            rules.check_evidence(event, evidence, self._contract)
+            rules.check_evidence(event, evidence, self._contract, planned.task(event.get("task_id")))
         return rules.replay(plans[0]["value"], events)
 
     def state(self) -> rules.PlanState:
@@ -89,9 +91,11 @@ class FilePlan:
             task = state.current()
             if task is None:
                 raise rules.PlanTransitionError("No task is current.")
+            # A verified record for other cases or another file is not evidence for this task.
             fresh = [r for r in matching(records, task.task_id, self.verification)
                      if r["id"] > (task.current_since or 0) and r["id"] not in state.consumed_evidence
-                     and r["value"].get("outcome") in rules.DECISIVE_OUTCOMES]
+                     and r["value"].get("outcome") in rules.DECISIVE_OUTCOMES
+                     and not rules.binding_reasons(task, r["value"])]
             if not fresh:
                 raise rules.PlanTransitionError(
                     f"No verified or rejected file_verification record for {task.task_id}; the plan does not advance.")

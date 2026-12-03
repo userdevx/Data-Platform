@@ -10,6 +10,8 @@ rather than trusted. Rules:
     change audit and verification meeting the verification contract),
     recorded after the task became current and before the transition that
     uses it, and never used before;
+  * each task holds its acceptance cases; a verified record counts only
+    if it judged exactly those cases, for the task's own file;
   * file paths must be canonical relative paths, so one file has one name;
   * "awaiting_verification" never moves the plan;
   * "rejected" keeps the task current until the attempt limit; then the
@@ -25,9 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Callable, Optional
 
+from engine.application_engineering.acceptance_cases import CASE_FIELDS, AcceptanceCaseError, validate_cases
 from engine.application_engineering.file_plan_settings import FilePlanError
 from engine.application_engineering.file_verification import OUTCOME_REJECTED, OUTCOME_VERIFIED
 
+# Version 2: tasks carry acceptance cases. Earlier plan records are refused, never reinterpreted.
+PLAN_SCHEMA_VERSION = 2
 PENDING, CURRENT, VERIFIED, FAILED = "pending", "current", "verified", "failed"
 DECISIVE_OUTCOMES = (OUTCOME_VERIFIED, OUTCOME_REJECTED)
 PLAN_IN_PROGRESS, PLAN_COMPLETE, PLAN_FAILED = "in_progress", "complete", "failed"
@@ -56,6 +61,7 @@ class TaskState:
     file: str
     task: str
     read_files: list[str]
+    acceptance_cases: list[dict[str, Any]]
     status: str = PENDING
     attempts: int = 0
     current_since: Optional[int] = None
@@ -120,12 +126,20 @@ def validate_tasks(tasks: Any) -> list[dict[str, Any]]:
         if not isinstance(text, str) or not text.strip():
             raise FilePlanError(f"Task {task_id} has no task text.")
         reads = _read_files(task_id, file, task.get("read_files"))
+        try:
+            cases = validate_cases(file, task.get("acceptance_cases"))
+        except AcceptanceCaseError as exc:
+            raise FilePlanError(f"Task {task_id}: {exc}") from exc
         seen.add(task_id)
-        clean.append({"task_id": task_id, "file": file, "task": text.strip(), "read_files": reads})
+        clean.append({"task_id": task_id, "file": file, "task": text.strip(), "read_files": reads,
+                      "acceptance_cases": cases})
     return clean
 
 
 def initial_state(plan: dict[str, Any]) -> PlanState:
+    if plan.get("schema_version") != PLAN_SCHEMA_VERSION:
+        raise FilePlanError(f"Plan record version {plan.get('schema_version')!r} is not supported; "
+                            f"expected {PLAN_SCHEMA_VERSION}.")
     return PlanState(plan_id=plan["plan_id"], tasks=[TaskState(**t) for t in validate_tasks(plan["tasks"])])
 
 
@@ -173,7 +187,23 @@ def apply(state: PlanState, event_id: int, event: dict[str, Any]) -> None:
 EvidenceCheck = Callable[[dict[str, Any]], list[str]]
 
 
-def check_evidence(event: dict[str, Any], evidence: Optional[dict[str, Any]], contract: EvidenceCheck) -> None:
+def binding_reasons(task: TaskState, evidence: dict[str, Any]) -> list[str]:
+    """A verified record counts for this task only if it judged exactly the task's
+    own acceptance cases for the task's file. A rejection never advances the plan."""
+    if evidence.get("outcome") != OUTCOME_VERIFIED:
+        return []
+    verification = evidence.get("verification")
+    if not isinstance(verification, dict) or verification.get("file") != task.file:
+        return ["verification_not_for_this_file"]
+    cases = verification.get("cases")
+    judged = [{k: c.get(k) for k in CASE_FIELDS} for c in cases if isinstance(c, dict)] if isinstance(cases, list) else None
+    if judged != task.acceptance_cases:
+        return ["cases_not_planned"]
+    return []
+
+
+def check_evidence(event: dict[str, Any], evidence: Optional[dict[str, Any]], contract: EvidenceCheck,
+                   task: TaskState) -> None:
     """A stored transition must point at the file_verification record that justifies it,
     and that record's outcome must follow from its own evidence."""
     expected = EVIDENCE_OUTCOME.get(event.get("action"))
@@ -184,7 +214,7 @@ def check_evidence(event: dict[str, Any], evidence: Optional[dict[str, Any]], co
             or event.get("outcome") != expected):
         raise PlanTransitionError(
             f"Transition for {event.get('task_id')} is not backed by its file_verification record.")
-    reasons = contract(evidence)
+    reasons = contract(evidence) + binding_reasons(task, evidence)
     if reasons:
         raise PlanTransitionError(
             f"Evidence for {event.get('task_id')} does not support its outcome: {', '.join(reasons)}")
@@ -226,7 +256,7 @@ def conclude(state: PlanState, evidence_id: int, evidence: dict[str, Any], max_a
     if evidence_id in state.consumed_evidence or task.current_since is None or evidence_id <= task.current_since:
         raise PlanTransitionError("Evidence is older than the current attempt or was already used.")
     outcome = evidence.get("outcome")
-    reasons = contract(evidence)
+    reasons = contract(evidence) + binding_reasons(task, evidence)
     if reasons:
         raise PlanTransitionError(f"Evidence does not support its outcome: {', '.join(reasons)}")
     common = {"evidence_record_id": evidence_id, "outcome": outcome}

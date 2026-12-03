@@ -26,6 +26,12 @@ from engine.application_engineering.execution_policy import (
     BuilderExecutionPolicy,
     make_builder_manager,
 )
+from engine.application_engineering.script_command import (
+    INTERPRETERS,
+    ScriptPathError,
+    check_script,
+    guest_argv,
+)
 from engine.sandbox.models import (
     SandboxRequest,
     ResourceLimits,
@@ -216,23 +222,15 @@ class ApplicationEngineeringRuntime:
                 "Only Python script execution is verified."
             )
 
-        if argv[0] not in {"python", "python3"}:
+        if argv[0] not in INTERPRETERS:
             raise ApplicationEngineeringError(
                 "Executable is not verified in the Builder image."
             )
 
-        script_argument = argv[1]
-        script_path = Path(script_argument)
-
-        if (
-            script_path.is_absolute()
-            or not script_argument.endswith(".py")
-            or script_argument.startswith("-")
-            or any(part == ".." for part in script_path.parts)
-        ):
-            raise ApplicationEngineeringError(
-                "Invalid Python script path."
-            )
+        try:
+            script_path = Path(check_script(argv[1]))
+        except ScriptPathError as exc:
+            raise ApplicationEngineeringError(str(exc)) from exc
 
         resolved = (self.workspace / script_path).resolve()
 
@@ -244,11 +242,17 @@ class ApplicationEngineeringRuntime:
                 "Python script is outside the workspace or missing."
             )
 
-        guest_path = (
-            Path("/workspace")
-            / resolved.relative_to(self.workspace)
+        return guest_argv(
+            resolved.relative_to(self.workspace).as_posix()
         )
-        return ["python3", str(guest_path)]
+
+    def run_step(
+        self,
+        step: ValidationStep,
+    ) -> dict[str, Any]:
+        """Run one validation step in the Builder sandbox and record its
+        stage result. Used to verify a single file without a full plan."""
+        return self._execute_step(step)
 
     def _execute_step(
         self,

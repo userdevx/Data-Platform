@@ -21,13 +21,9 @@
   "verification": {
     "runtime_kind": "gvisor",
     "isolation_class": "kernel_emulation",
-    "required_stages": [
-      "test"
-    ],
-    "tests": {
+    "acceptance": {
       "stage": "test",
-      "runner": "unittest",
-      "minimum_executed": 1
+      "runner_sha256": "4aca6411dd8fc2ff4ac235cd9193ae75230205209be387b54893dd9c0202d454"
     }
   }
 }

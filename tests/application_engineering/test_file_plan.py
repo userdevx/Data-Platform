@@ -22,15 +22,20 @@ from engine.application_engineering.file_verification_settings import load_setti
 from engine.data_engine.record_writer import DataEngineRecordWriter
 from engine.query import QueryService
 from engine.storage.json_backend import LocalJsonStorageBackend
+from tests.application_engineering.acceptance_evidence import passing_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = load_settings(ROOT)
 FV = load_fv(ROOT)
 AFTER_SHA = hashlib.sha256(b"code").hexdigest()
 TASKS = [
-    {"task_id": "t1", "file": "app/a.py", "task": "Write a.", "read_files": ["app/contract.py"]},
-    {"task_id": "t2", "file": "app/b.py", "task": "Write b.", "read_files": ["app/a.py"]},
+    {"task_id": "t1", "file": "app/a.py", "task": "Write a.", "read_files": ["app/contract.py"],
+     "acceptance_cases": [{"case_id": "a1", "function": "a", "args": [1], "kwargs": {}, "expected": 2}]},
+    {"task_id": "t2", "file": "app/b.py", "task": "Write b.", "read_files": ["app/a.py"],
+     "acceptance_cases": [{"case_id": "b1", "function": "b", "args": [], "kwargs": {"n": 2}, "expected": [2]}]},
 ]
+PLANNED = {t["task_id"]: (t["file"], t["acceptance_cases"]) for t in TASKS}
+ONE_CASE = [{"case_id": "c", "function": "f", "expected": 1}]
 
 
 def open_store(path):
@@ -53,18 +58,16 @@ def plan(store):
     return FilePlan.create(ROOT, store[0], "plan-1", TASKS)
 
 
-def sandbox_proof():
-    """Verification in the shape the sandbox stages record, for AFTER_SHA."""
-    return {"passed": True, "verified_sha256": AFTER_SHA, "steps": [{
-        "stage": "test", "execution_id": "exec-1", "runtime_kind": FV.runtime_kind,
-        "isolation_class": FV.isolation_class, "exit_code": 0, "success": True, "timed_out": False,
-        "stdout": "", "stderr": "Ran 1 test in 0.001s\n\nOK\n"}]}
+def sandbox_proof(task_id="t1", file=None, cases=None):
+    """Evidence of the task's cases passing, in the shape the sandbox run records, for AFTER_SHA."""
+    planned_file, planned_cases = PLANNED.get(task_id, PLANNED["t1"])
+    return passing_evidence(FV, file or planned_file, AFTER_SHA, planned_cases if cases is None else cases)
 
 
-def evidence(store, task_id, file, outcome):
+def evidence(store, task_id, file, outcome, cases=None):
     """A file_verification record with the given outcome, built by the real record code."""
     audit = {"passed": outcome != "rejected", "before_sha256": None, "after_sha256": AFTER_SHA}
-    verification = sandbox_proof() if outcome == "verified" else None
+    verification = sandbox_proof(task_id, file, cases) if outcome == "verified" else None
     value = build_value(task_id=task_id, file=file, agent_result={}, diff_audit=audit,
                         settings=FV, verification=verification)
     assert value["outcome"] == outcome
@@ -105,6 +108,11 @@ def test_invalid_configuration_fails_closed(tmp_path, change):
         load_settings(tmp_path)
 
 
+def with_cases(task):
+    """A task given a valid acceptance case, so it is refused only for the fault under test."""
+    return {"acceptance_cases": ONE_CASE, **task} if isinstance(task, dict) else task
+
+
 @pytest.mark.parametrize("tasks", [
     [], [{"task_id": "t", "file": "a.py", "task": " "}],
     [{"task_id": "t", "file": "../a.py", "task": "x"}], [{"task_id": "t", "file": "/a.py", "task": "x"}],
@@ -121,10 +129,21 @@ def test_invalid_configuration_fails_closed(tmp_path, change):
     [{"task_id": "t", "file": "app/a.py/", "task": "x"}],
     [{"task_id": "t", "file": " app/a.py", "task": "x"}],
     [{"task_id": "t", "file": ".", "task": "x"}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": []}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": None}],
+    [{"task_id": "t", "file": "page.html", "task": "x"}],
+    [{"task_id": "t", "file": "app/my-page.py", "task": "x"}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{"case_id": "c", "function": "f"}]}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{"case_id": "c", "function": "f()", "expected": 1}]}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{"case_id": " ", "function": "f", "expected": 1}]}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": ONE_CASE + ONE_CASE}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{**ONE_CASE[0], "args": "x"}]}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{**ONE_CASE[0], "expected": float("nan")}]}],
+    [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{**ONE_CASE[0], "extra": 1}]}],
 ])
 def test_invalid_plans_are_refused(store, tasks):
     with pytest.raises(FilePlanError):
-        FilePlan.create(ROOT, store[0], "plan-x", tasks)
+        FilePlan.create(ROOT, store[0], "plan-x", [with_cases(t) for t in tasks])
     assert store[0].get_all_records() == []
 
 
@@ -178,7 +197,7 @@ def test_verified_record_without_sandbox_evidence_cannot_advance(store, plan):
     plan.start_next()
     weak = build_value(task_id="t1", file="app/a.py", agent_result={}, settings=FV,
                        diff_audit={"passed": True, "after_sha256": AFTER_SHA}, verification=sandbox_proof())
-    weak["verification"]["steps"][0]["runtime_kind"] = "podman"
+    weak["verification"]["cases"][0]["step"]["runtime_kind"] = "podman"
     write_record(store[1], weak, FV)  # outcome claims "verified"; the evidence says otherwise
     with pytest.raises(rules.PlanTransitionError, match="does not support its outcome"):
         plan.conclude_current()
@@ -274,6 +293,9 @@ def test_used_evidence_cannot_verify_a_reopened_task(store, plan):
 def test_evidence_for_another_file_is_refused(store, plan):
     plan.start_next()
     evidence(store, "t1", "app/other.py", "verified")
+    with pytest.raises(rules.PlanTransitionError, match="does not advance"):
+        plan.conclude_current()
+    evidence(store, "t1", "app/other.py", "rejected")
     with pytest.raises(rules.PlanTransitionError, match="different task or file"):
         plan.conclude_current()
 
@@ -417,3 +439,51 @@ def test_concurrent_processes_make_one_transition(path, store, plan, action):
     assert outcomes == ["ok", "refused", "refused", "refused"]
     assert len(transitions(store)) == before + 1
     plan.state()  # the stored history is still valid
+
+
+def test_plan_record_carries_its_schema_version(store, plan):
+    (record,) = [r for r in store[0].get_all_records() if r["data_type"] == "file_plan"]
+    assert record["value"]["schema_version"] == rules.PLAN_SCHEMA_VERSION
+    assert record["value"]["tasks"][0]["acceptance_cases"] == TASKS[0]["acceptance_cases"]
+
+
+def test_plan_records_of_another_version_are_refused_not_reinterpreted(store):
+    forged(store, {"plan_id": "old", "tasks": [{"task_id": "o1", "file": "a.py", "task": "x"}]},
+           SETTINGS.plan_record)
+    with pytest.raises(FilePlanError, match="version"):
+        FilePlan(ROOT, store[0], "old").state()
+
+
+def test_expected_values_stay_in_the_plan(plan):
+    assert plan.state().task("t2").acceptance_cases == [
+        {"case_id": "b1", "function": "b", "args": [], "kwargs": {"n": 2}, "expected": [2]}]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"cases": [{"case_id": "x", "function": "a", "args": [1], "kwargs": {}, "expected": 2}]},
+    {"cases": [{"case_id": "a1", "function": "a", "args": [1], "kwargs": {}, "expected": 3}]},
+    {"file": "app/b.py"},
+])
+def test_verified_record_for_other_cases_or_file_cannot_advance(store, plan, kwargs):
+    """Passing evidence for anything but the task's own cases on its own file is not evidence."""
+    plan.start_next()
+    value = build_value(task_id="t1", file="app/a.py", agent_result={}, settings=FV,
+                        diff_audit={"passed": True, "before_sha256": None, "after_sha256": AFTER_SHA},
+                        verification=sandbox_proof("t1", **kwargs))
+    write_record(store[1], value, FV)
+    with pytest.raises(rules.PlanTransitionError, match="does not advance"):
+        plan.conclude_current()
+    with pytest.raises(rules.PlanTransitionError, match="cases_not_planned|not_for_this_file|does not support"):
+        rules.conclude(plan.state(), 10**6, value, SETTINGS.max_attempts_per_task, plan._contract)
+    evidence(store, "t1", "app/a.py", "verified")
+    plan.conclude_current()
+    assert statuses(plan) == ["verified", "pending"]
+
+
+def test_replay_refuses_a_transition_verified_by_other_cases(store, plan):
+    plan.start_next()
+    other = evidence(store, "t1", "app/a.py", "verified", cases=TASKS[1]["acceptance_cases"])
+    forged(store, {"plan_id": "plan-1", "task_id": "t1", "file": "app/a.py", "action": "verified",
+                   "from": "current", "to": "verified", "outcome": "verified", "evidence_record_id": other["id"]})
+    with pytest.raises(rules.PlanTransitionError, match="cases_not_planned"):
+        plan.state()

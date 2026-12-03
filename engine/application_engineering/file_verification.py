@@ -97,6 +97,8 @@ def evidence_reasons(value: Any, settings: FileVerificationSettings) -> list[str
     if (audit.get("before_sha256") != value.get("before_sha256")
             or audit.get("after_sha256") != value.get("after_sha256")):
         reasons.append("hashes_differ_from_change_audit")
+    if isinstance(verification, dict) and verification.get("file") != value.get("file"):
+        reasons.append("verification_for_another_file")
     if outcome(audit, verification, settings) != value.get("outcome"):
         reasons.append("outcome_does_not_follow_from_evidence")
     if value.get("outcome") == OUTCOME_VERIFIED:
