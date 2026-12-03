@@ -26,6 +26,8 @@ class FileVerificationSettings:
     runtime_kind: str
     isolation_class: str
     required_stages: tuple[str, ...]
+    tests_stage: str
+    minimum_tests_executed: int
 
 
 def _text(value: object, name: str) -> str:
@@ -71,6 +73,7 @@ def load_settings(project_root: Path) -> FileVerificationSettings:
     except re.error as exc:
         raise FileVerificationError(f"Invalid format leak pattern: {exc}") from exc
     runtime_kind, isolation_class, stages = _verification(document.get("verification"))
+    tests_stage, minimum = _tests(document["verification"].get("tests"), stages)
     return FileVerificationSettings(
         record=record,
         max_diff_characters=limit,
@@ -79,6 +82,8 @@ def load_settings(project_root: Path) -> FileVerificationSettings:
         runtime_kind=runtime_kind,
         isolation_class=isolation_class,
         required_stages=stages,
+        tests_stage=tests_stage,
+        minimum_tests_executed=minimum,
     )
 
 
@@ -96,3 +101,20 @@ def _verification(section: object) -> tuple[str, str, tuple[str, ...]]:
     if not isinstance(stages, list) or not stages or len(set(stages)) != len(stages):
         raise FileVerificationError("Invalid file verification setting: verification.required_stages")
     return runtime, isolation, tuple(_text(stage, "verification.required_stages") for stage in stages)
+
+
+SUPPORTED_TEST_RUNNERS = ("unittest",)
+
+
+def _tests(section: object, stages: tuple[str, ...]) -> tuple[str, int]:
+    """Which stage runs the tests, with which runner, and how many must actually execute."""
+    if not isinstance(section, dict):
+        raise FileVerificationError("Invalid file verification setting: verification.tests")
+    stage, runner, minimum = section.get("stage"), section.get("runner"), section.get("minimum_executed")
+    if stage not in stages:
+        raise FileVerificationError("Invalid file verification setting: verification.tests.stage")
+    if runner not in SUPPORTED_TEST_RUNNERS:
+        raise FileVerificationError("Invalid file verification setting: verification.tests.runner")
+    if type(minimum) is not int or minimum < 1:
+        raise FileVerificationError("Invalid file verification setting: verification.tests.minimum_executed")
+    return stage, minimum

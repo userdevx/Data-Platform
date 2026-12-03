@@ -23,6 +23,11 @@
     "isolation_class": "kernel_emulation",
     "required_stages": [
       "test"
-    ]
+    ],
+    "tests": {
+      "stage": "test",
+      "runner": "unittest",
+      "minimum_executed": 1
+    }
   }
 }

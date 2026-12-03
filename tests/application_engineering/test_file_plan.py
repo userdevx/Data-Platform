@@ -57,7 +57,8 @@ def sandbox_proof():
     """Verification in the shape the sandbox stages record, for AFTER_SHA."""
     return {"passed": True, "verified_sha256": AFTER_SHA, "steps": [{
         "stage": "test", "execution_id": "exec-1", "runtime_kind": FV.runtime_kind,
-        "isolation_class": FV.isolation_class, "exit_code": 0, "success": True, "timed_out": False}]}
+        "isolation_class": FV.isolation_class, "exit_code": 0, "success": True, "timed_out": False,
+        "stdout": "", "stderr": "Ran 1 test in 0.001s\n\nOK\n"}]}
 
 
 def evidence(store, task_id, file, outcome):

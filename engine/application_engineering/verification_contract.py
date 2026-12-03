@@ -5,7 +5,10 @@ file (the same shape ApplicationEngineeringRuntime records for each stage).
 It counts only when every stage ran in the configured sandbox runtime and
 isolation, succeeded with exit code 0 without timing out, carries its own
 execution id, the required stages are all present, and the file hash it
-verified is the hash the change audit recorded. Anything else is a reason
+verified is the hash the change audit recorded. The test stage must also
+show a finished unittest run whose result is OK with at least the
+configured number of tests actually executed (skipped tests do not count),
+so a process that merely exits 0 is not proof. Anything else is a reason
 to reject; an empty list of reasons is the only way to "verified"."""
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from engine.application_engineering.file_verification_settings import FileVerificationSettings
+from engine.application_engineering.unittest_summary import parse as parse_unittest
 
 
 def _step_reasons(index: int, step: Any, settings: FileVerificationSettings) -> list[str]:
@@ -29,6 +33,21 @@ def _step_reasons(index: int, step: Any, settings: FileVerificationSettings) -> 
         reasons.append(f"step_{index}_no_execution_id")
     if not isinstance(step.get("stage"), str):
         reasons.append(f"step_{index}_no_stage")
+    if step.get("stage") == settings.tests_stage:
+        reasons.extend(_test_reasons(index, step, settings))
+    return reasons
+
+
+def _test_reasons(index: int, step: dict, settings: FileVerificationSettings) -> list[str]:
+    """The test stage must show real tests passing, read from the runner's own summary."""
+    summary = parse_unittest(step.get("stderr"))
+    if summary is None:
+        return [f"step_{index}_no_test_summary"]
+    reasons = []
+    if summary["status"] != "OK":
+        reasons.append(f"step_{index}_tests_not_ok")
+    if summary["tests_executed"] < settings.minimum_tests_executed:
+        reasons.append(f"step_{index}_too_few_tests_executed")
     return reasons
 
 

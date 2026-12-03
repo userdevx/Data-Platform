@@ -15,6 +15,7 @@ from engine.application_engineering.file_verification import build_value, outcom
 from engine.application_engineering.file_verification_settings import (
     SETTINGS_PATH, FileVerificationError, load_settings,
 )
+from engine.application_engineering.unittest_summary import parse as parse_unittest
 from engine.application_engineering.verification_contract import verification_reasons
 from engine.data_engine.record_writer import DataEngineRecordWriter
 from engine.query import QueryService
@@ -58,6 +59,11 @@ def test_record_identity_comes_from_configuration():
     lambda d: d.pop("verification"), lambda d: d["verification"].update(runtime_kind="none"),
     lambda d: d["verification"].update(isolation_class="none"),
     lambda d: d["verification"].update(required_stages=[]),
+    lambda d: d["verification"].pop("tests"),
+    lambda d: d["verification"]["tests"].update(stage="build"),
+    lambda d: d["verification"]["tests"].update(runner="nose"),
+    lambda d: d["verification"]["tests"].update(minimum_executed=0),
+    lambda d: d["verification"]["tests"].update(minimum_executed=True),
 ])
 def test_invalid_configuration_fails_closed(tmp_path, change):
     document = json.loads((ROOT / SETTINGS_PATH).read_text())
@@ -125,10 +131,14 @@ def test_diff_is_capped():
     assert len(result["unified_diff"]) == SETTINGS.max_diff_characters
 
 
+UNITTEST_OK = "..\n" + "-" * 70 + "\nRan 2 tests in 0.001s\n\nOK\n"
+
+
 def step(**fields):
     """One stage result in the shape ApplicationEngineeringRuntime records."""
     result = {"stage": "test", "execution_id": "x1", "runtime_kind": SETTINGS.runtime_kind,
-              "isolation_class": SETTINGS.isolation_class, "exit_code": 0, "success": True, "timed_out": False}
+              "isolation_class": SETTINGS.isolation_class, "exit_code": 0, "success": True, "timed_out": False,
+              "stdout": "", "stderr": UNITTEST_OK}
     result.update(fields)
     return result
 
@@ -157,6 +167,11 @@ def test_complete_sandbox_evidence_meets_the_contract():
     (proof(steps=[step(stage="compile")]), "missing_stage_test"),
     (proof(steps=["text"]), "step_0_invalid"),
     ("passed", "verification_invalid"),
+    (proof(steps=[step(stderr="")]), "step_0_no_test_summary"),
+    (proof(steps=[step(stderr="hello\n")]), "step_0_no_test_summary"),
+    (proof(steps=[step(stderr="Ran 1 test in 0.001s\n\nFAILED (failures=1)\n")]), "step_0_tests_not_ok"),
+    (proof(steps=[step(stderr="Ran 0 tests in 0.000s\n\nNO TESTS RAN\n")]), "step_0_too_few_tests_executed"),
+    (proof(steps=[step(stderr="Ran 1 test in 0.000s\n\nOK (skipped=1)\n")]), "step_0_too_few_tests_executed"),
 ])
 def test_incomplete_evidence_never_verifies(verification, reason):
     assert reason in verification_reasons(verification, h(AFTER), SETTINGS)
@@ -233,3 +248,32 @@ def test_runner_refuses_invalid_tasks_before_dispatch(tmp_path):
         file_task_runner.run_file_task(ROOT, _workspace(tmp_path), writer,
                                        task_id="t3", file=FILE, task=" ")
     assert read_back(query, "t3", SETTINGS) == []
+
+
+@pytest.mark.parametrize("output, expected", [
+    (UNITTEST_OK, {"status": "OK", "tests_run": 2, "tests_executed": 2}),
+    ("Ran 1 test in 0.001s\n\nFAILED (failures=1, errors=2)\n",
+     {"status": "FAILED", "failures": 1, "errors": 2}),
+    ("Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", {"status": "NO TESTS RAN", "tests_executed": 0}),
+    ("Ran 3 tests in 0.010s\n\nOK (skipped=2)\n", {"status": "OK", "tests_executed": 1, "skipped": 2}),
+    ("Ran 3 tests in 0.1s\n\nOK (expected failures=1)\n", {"status": "OK", "expected_failures": 1}),
+    ("Ran 9 tests in 0.1s\n\nOK\nlater\nRan 1 test in 0.1s\n\nFAILED (errors=1)\n", {"status": "FAILED", "tests_run": 1}),
+])
+def test_unittest_summary_is_read_from_the_runner_output(output, expected):
+    summary = parse_unittest(output)
+    assert {k: summary[k] for k in expected} == expected
+
+
+@pytest.mark.parametrize("output", ["", "hello\n", "Ran 2 tests in 0.1s\n", None, 3])
+def test_no_finished_unittest_run_means_no_summary(output):
+    assert parse_unittest(output) is None
+
+
+def test_minimum_executed_tests_comes_from_configuration(tmp_path):
+    document = json.loads((ROOT / SETTINGS_PATH).read_text())
+    document["verification"]["tests"]["minimum_executed"] = 3
+    (tmp_path / SETTINGS_PATH).parent.mkdir(parents=True)
+    (tmp_path / SETTINGS_PATH).write_text(json.dumps(document))
+    settings = load_settings(tmp_path)
+    assert "step_0_too_few_tests_executed" in verification_reasons(proof(), h(AFTER), settings)
+    assert verification_reasons(proof(), h(AFTER), SETTINGS) == []
