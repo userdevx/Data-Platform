@@ -1,7 +1,6 @@
 import ApplicationPreview from "./ApplicationPreview";
-import {
-  useState,
-} from "react";
+import { useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 
 import {
   openPath,
@@ -14,6 +13,7 @@ import {
 } from "../bridge/applicationGenerationBridge";
 
 import "./ApplicationsPage.css";
+import "./ApplicationsExperience.css";
 
 
 function errorText(
@@ -64,12 +64,7 @@ export default function ApplicationsPage() {
 
   const [buildWorkspaceOpen, setBuildWorkspaceOpen] = useState(false);
 
-  function returnToRequest(): void {
-    setBuildWorkspaceOpen(false);
-    setResult(null);
-    setBuildEvents([]);
-    setBuildError("");
-  }
+  const recoveryIntent = useRef(0);
 
   const canBuild =
     request.trim().length > 0
@@ -80,6 +75,9 @@ export default function ApplicationsPage() {
     if (!canBuild) {
       return;
     }
+
+    recoveryIntent.current += 1;
+    let verifiedBuild = false;
 
     setBuildWorkspaceOpen(true);
 
@@ -106,7 +104,12 @@ export default function ApplicationsPage() {
           );
         },
       );
+      if (generated.success !== true) {
+        throw new Error("Builder verification did not pass.");
+      }
+
       setResult(generated);
+      verifiedBuild = true;
     } catch (error) {
       setBuildError(
         errorText(
@@ -117,29 +120,15 @@ export default function ApplicationsPage() {
       setBuilding(
         false,
       );
-      setBuildWorkspaceOpen(false);
+      setBuildWorkspaceOpen((open) => open || verifiedBuild);
     }
   }
 
 
   return (
-    <div className={buildWorkspaceOpen ? "dw-builder-split-layout" : undefined}>
+    <div className={buildWorkspaceOpen ? "dw-builder-split-layout" : "dw-builder-idle-layout"}>
 <main className="dw-build-page">
-      {buildWorkspaceOpen && !building && (
-        <div style={{
-          display: "flex",
-          justifyContent: "flex-end",
-          padding: "12px 16px",
-        }}>
-          <button
-            type="button"
-            onClick={returnToRequest}
-            className="dw-build-open-button"
-          >
-            New Request
-          </button>
-        </div>
-      )}
+
 
       <section
         className="dw-build-page__content"
@@ -167,6 +156,7 @@ export default function ApplicationsPage() {
             aria-label="Describe your application"
             placeholder="Describe the application, users, features, data, and behavior you need…"
             onChange={(event) => {
+              recoveryIntent.current += 1;
               setRequest(
                 event.target.value,
               );
@@ -248,59 +238,6 @@ export default function ApplicationsPage() {
           </section>
         ) : null}
 
-
-        {result?.phases?.length ? (
-          <section
-            className="dw-build-pipeline"
-            aria-label="Application build progress"
-          >
-            <div className="dw-build-pipeline__header">
-              <strong>
-                Build pipeline
-              </strong>
-
-              <span>
-                Verified locally
-              </span>
-            </div>
-
-            <div className="dw-build-pipeline__steps">
-              {result.phases.map((phase) => (
-                <div
-                  key={phase.id}
-                  className={
-                    `dw-build-phase is-${phase.status}`
-                  }
-                >
-                  <span
-                    className="dw-build-phase__indicator"
-                    aria-hidden="true"
-                  >
-                    {phase.status === "success"
-                      ? "✓"
-                      : phase.status === "error"
-                        ? "!"
-                        : phase.status === "running"
-                          ? "•"
-                          : "○"}
-                  </span>
-
-                  <div>
-                    <strong>
-                      {phase.label}
-                    </strong>
-
-                    <p>
-                      {phase.detail}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-
         {result ? (
           <section
             className="dw-build-result"
@@ -308,7 +245,11 @@ export default function ApplicationsPage() {
           >
             <div className="dw-build-result__copy">
               <strong>
-                Application generated
+                {result.phases?.some(
+                  (phase) => phase.label === "Source recovery"
+                )
+                  ? "Application recovered"
+                  : "Application generated"}
               </strong>
 
               <p>
@@ -322,7 +263,11 @@ export default function ApplicationsPage() {
               <span>
                 {result.files.length}
                 {" "}
-                files created
+                {result.phases?.some(
+                  (phase) => phase.label === "Source recovery"
+                )
+                  ? "files recovered"
+                  : "files created"}
               </span>
             </div>
 
@@ -343,7 +288,7 @@ export default function ApplicationsPage() {
 
 
       </section>
-      {(building || buildEvents.length > 0) && (
+      {buildWorkspaceOpen && (
         <section
           aria-label="Live build activity"
           style={{
@@ -356,6 +301,17 @@ export default function ApplicationsPage() {
           <h2 style={{ fontSize: "1rem" }}>
             Live build activity
           </h2>
+          <div className="dw-builder-conversation-request">
+            <span className="dw-builder-conversation-label">
+              You
+            </span>
+            <p>{request}</p>
+          </div>
+
+          <p className="dw-builder-conversation-label">
+            Application Engineering activity
+          </p>
+
 
           <ol aria-live="polite">
             {buildEvents.map((event) => (
@@ -363,6 +319,14 @@ export default function ApplicationsPage() {
                 key={`${event.session_id}-${event.sequence}`}
               >
                 {event.kind.split("_").join(" ")}
+
+                {typeof event.details.message === "string" ? (
+                  <p>{event.details.message}</p>
+                ) : null}
+
+                {typeof event.details.prompt === "string" ? (
+                  <p>{event.details.prompt}</p>
+                ) : null}
 
                 {typeof event.details.path === "string"
                   ? ` · ${event.details.path}`

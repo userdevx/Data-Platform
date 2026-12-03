@@ -93,6 +93,28 @@ def verify_web_application_behavior(
                     if inp.is_enabled():
                         inp.fill(f"Sample Item {idx + 1}")
                         controls_exercised += 1
+                        page.wait_for_timeout(50)
+                        if (
+                            page.locator("body").inner_html() != baseline_html
+                            or page.locator("body").inner_text().strip() != baseline_text
+                        ):
+                            dom_mutated = True
+                            break
+
+                # Support input-only or Enter-driven controls when no button triggers state change
+                if not dom_mutated:
+                    for idx in range(min(text_inputs.count(), 3)):
+                        inp = text_inputs.nth(idx)
+                        if inp.is_enabled():
+                            inp.press("Enter")
+                            controls_exercised += 1
+                            page.wait_for_timeout(100)
+                            if (
+                                page.locator("body").inner_html() != baseline_html
+                                or page.locator("body").inner_text().strip() != baseline_text
+                            ):
+                                dom_mutated = True
+                                break
 
                 for idx in range(min(num_inputs.count(), 3)):
                     inp = num_inputs.nth(idx)

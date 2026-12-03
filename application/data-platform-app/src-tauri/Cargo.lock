@@ -1024,6 +1024,7 @@ name = "data-platform-app"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "libc",
  "matrix-sdk",
  "serde",
  "serde_json",

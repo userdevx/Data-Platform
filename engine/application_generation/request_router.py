@@ -8,10 +8,52 @@ from pathlib import Path
 from engine.application_generation.template_catalog import (
     ApplicationTemplateCatalog,
 )
+from engine.application_generation.architecture_selector import (
+    ApplicationArchitectureSelector,
+    ArchitectureCoverage,
+    ArchitectureSelectionError,
+)
+from engine.application_generation.capability_resolver import (
+    ApplicationCapabilityResolver,
+    CapabilityResolutionError,
+)
 
 
 class ApplicationRoutingError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        architecture: ArchitectureCoverage | None = None,
+    ) -> None:
+        super().__init__(message)
+
+        # Structured diagnostics remain available to callers
+        # even when no routing decision is returned.
+        self.architecture = architecture
+        self.architecture_coverage = architecture
+
+
+class RequirementsNotIdentifiedError(ApplicationRoutingError):
+    """No route, default signal or capability matched the request.
+
+    Requirement analysis may resolve the request; without it the
+    Builder still fails closed with this error."""
+
+
+class MultipleRoutesMatchedError(ApplicationRoutingError):
+    """More than one registered route matched the request."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        candidates: tuple[str, ...],
+        required_capabilities: tuple[str, ...],
+    ) -> None:
+        super().__init__(message)
+        self.candidates = candidates
+        self.required_capabilities = required_capabilities
 
 
 @dataclass(frozen=True)
@@ -20,6 +62,7 @@ class RoutingDecision:
     matched_signals: tuple[str, ...]
     candidates: tuple[str, ...]
     strategy: str = "deterministic-manifest-v1"
+    architecture: ArchitectureCoverage | None = None
 
 
 class ApplicationRequestRouter:
@@ -28,9 +71,22 @@ class ApplicationRequestRouter:
         *,
         catalog: ApplicationTemplateCatalog,
         routes_path: Path,
+        capabilities_path: Path | None = None,
     ) -> None:
         self.catalog = catalog
         self.routes_path = Path(routes_path)
+
+        self.architecture_selector = ApplicationArchitectureSelector(
+            catalog
+        )
+        self.capability_resolver = ApplicationCapabilityResolver(
+            capabilities_path
+            if capabilities_path is not None
+            else (
+                Path(__file__).resolve().parents[2]
+                / "config/application_generation/capabilities.json"
+            )
+        )
 
     @staticmethod
     def _matches(request: str, signal: str) -> bool:
@@ -40,6 +96,54 @@ class ApplicationRequestRouter:
             + r"(?!\w)"
         )
         return re.search(expression, request, re.I) is not None
+
+    def _enforce_capabilities(
+        self,
+        required: tuple[str, ...],
+        supported: tuple[str, ...],
+        template_id: str,
+    ) -> ArchitectureCoverage:
+        try:
+            coverage = self.architecture_selector.evaluate(
+                required,
+                platform="linux",
+                preferred_template_id=template_id,
+            )
+        except ArchitectureSelectionError as exc:
+            raise ApplicationRoutingError(
+                str(exc)
+            ) from exc
+
+        # Validate declared coverage across eligible templates.
+        if coverage.missing_capabilities:
+            raise ApplicationRoutingError(
+                "Selected architecture for template "
+                + template_id
+                + " is missing mandatory capabilities: "
+                + ", ".join(coverage.missing_capabilities),
+                architecture=coverage,
+            )
+
+        # A complete set of declared capabilities does not
+        # establish a working multi-component integration.
+        if not coverage.standalone_candidate:
+            raise ApplicationRoutingError(
+                "Selected architecture requires an unverified "
+                "multi-component integration contract.",
+                architecture=coverage,
+            )
+
+        # Verify the selected template's capability declaration
+        # is consistent with the standalone selection.
+        if not set(required).issubset(set(supported)):
+            raise ApplicationRoutingError(
+                "Selected template capability declaration "
+                "does not satisfy the standalone architecture.",
+                architecture=coverage,
+            )
+
+        # Capability coverage is not runtime verification.
+        return coverage
 
     def route(self, request: str) -> RoutingDecision:
         if not isinstance(request, str) or not request.strip():
@@ -75,6 +179,32 @@ class ApplicationRequestRouter:
             )
 
         registered = self.catalog.discover()
+
+        try:
+            required_capabilities = (
+                self.capability_resolver.resolve(request)
+            )
+        except CapabilityResolutionError as exc:
+            raise ApplicationRoutingError(str(exc)) from exc
+
+        default_template_id = document.get('default_template_id')
+        generic_signals = document.get('generic_application_signals', [])
+        if default_template_id is not None:
+            if (
+                not isinstance(default_template_id, str)
+                or default_template_id not in registered
+                or not isinstance(generic_signals, list)
+                or not generic_signals
+                or any(
+                    not isinstance(signal, str)
+                    or not signal.strip()
+                    for signal in generic_signals
+                )
+            ):
+                raise ApplicationRoutingError(
+                    'Invalid default application route configuration.'
+                )
+
         matches: dict[str, tuple[str, ...]] = {}
         configured = set()
 
@@ -127,15 +257,72 @@ class ApplicationRequestRouter:
             )
 
         if not matches:
-            raise ApplicationRoutingError(
+            generic_matches = tuple(
+                signal
+                for signal in generic_signals
+                if self._matches(request, signal)
+            )
+
+            if default_template_id is not None and generic_matches:
+                definition = registered[default_template_id]
+                if 'linux' not in definition.platforms:
+                    raise ApplicationRoutingError(
+                        'Default application template is not enabled for Linux.'
+                    )
+                coverage = self._enforce_capabilities(
+                    required_capabilities,
+                    definition.capabilities,
+                    default_template_id,
+                )
+
+                return RoutingDecision(
+                    template_id=default_template_id,
+                    matched_signals=generic_matches,
+                    candidates=(default_template_id,),
+                    strategy='deterministic-default-manifest-v1',
+                    architecture=coverage,
+                )
+
+            if required_capabilities:
+                try:
+                    coverage = self.architecture_selector.evaluate(
+                        required_capabilities,
+                        platform="linux",
+                    )
+                except ArchitectureSelectionError as exc:
+                    raise ApplicationRoutingError(
+                        str(exc)
+                    ) from exc
+
+                if coverage.missing_capabilities:
+                    reason = (
+                        "No registered template satisfies mandatory "
+                        "capabilities: "
+                        + ", ".join(coverage.missing_capabilities)
+                    )
+                else:
+                    reason = (
+                        "No registered route or verified architecture "
+                        "integration contract satisfies mandatory "
+                        "capabilities."
+                    )
+
+                raise ApplicationRoutingError(
+                    reason,
+                    architecture=coverage,
+                )
+
+            raise RequirementsNotIdentifiedError(
                 "Application requirements do not identify "
                 "a supported generation capability."
             )
 
         if len(matches) != 1:
-            raise ApplicationRoutingError(
+            raise MultipleRoutesMatchedError(
                 "Application requirements match multiple "
-                "capabilities. Specify the intended target."
+                "capabilities. Specify the intended target.",
+                candidates=tuple(sorted(matches)),
+                required_capabilities=tuple(required_capabilities),
             )
 
         template_id, signals = next(iter(matches.items()))
@@ -146,8 +333,56 @@ class ApplicationRequestRouter:
                 "Selected template is not enabled for Linux."
             )
 
+        coverage = self._enforce_capabilities(
+            required_capabilities,
+            definition.capabilities,
+            template_id,
+        )
+
         return RoutingDecision(
             template_id=template_id,
             matched_signals=signals,
             candidates=tuple(sorted(matches)),
+            architecture=coverage,
+        )
+
+    def decide_from_analysis(
+        self,
+        *,
+        template_id: str,
+        required_capabilities: tuple[str, ...],
+        candidates: tuple[str, ...],
+    ) -> RoutingDecision:
+        """Apply the same checks as deterministic routing to a template
+        chosen by requirement analysis. Raises ApplicationRoutingError
+        unless the template is registered, eligible for the verified
+        platform and covers every required capability on its own."""
+
+        registered = self.catalog.discover()
+
+        if template_id not in registered or template_id not in candidates:
+            raise ApplicationRoutingError(
+                "Requirement analysis selected a template that is "
+                "not a registered candidate."
+            )
+
+        definition = registered[template_id]
+
+        if "linux" not in definition.platforms:
+            raise ApplicationRoutingError(
+                "Selected template is not enabled for Linux."
+            )
+
+        coverage = self._enforce_capabilities(
+            tuple(required_capabilities),
+            definition.capabilities,
+            template_id,
+        )
+
+        return RoutingDecision(
+            template_id=template_id,
+            matched_signals=(),
+            candidates=tuple(candidates),
+            strategy="model-requirement-analysis-v1",
+            architecture=coverage,
         )

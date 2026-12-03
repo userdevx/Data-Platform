@@ -46,5 +46,10 @@
         "file automation"
       ]
     }
+  ],
+  "default_template_id": "web-basic",
+  "generic_application_signals": [
+    "application",
+    "app"
   ]
 }

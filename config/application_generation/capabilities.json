@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "required_capabilities": [
+    {
+      "id": "interactive-3d",
+      "signals": [
+        "3d",
+        "three-dimensional",
+        "webgl",
+        "interactive 3d"
+      ]
+    },
+    {
+      "id": "multiuser-access",
+      "signals": [
+        "multiuser",
+        "multi-user",
+        "multiple users",
+        "user accounts",
+        "creator channels",
+        "audiences",
+        "followers",
+        "subscribers",
+        "creator community",
+        "shared accounts"
+      ]
+    },
+    {
+      "id": "media-upload",
+      "signals": [
+        "upload",
+        "uploads",
+        "uploading",
+        "publish clips",
+        "publish videos",
+        "post clips",
+        "post videos",
+        "publish tracks",
+        "creator uploads"
+      ]
+    },
+    {
+      "id": "media-playback",
+      "signals": [
+        "watch",
+        "watch videos",
+        "video playback",
+        "listen to music",
+        "audio playback",
+        "watch clips",
+        "view videos",
+        "play videos",
+        "listen to tracks",
+        "play audio"
+      ]
+    },
+    {
+      "id": "media-sharing",
+      "signals": [
+        "share videos",
+        "share music",
+        "share content",
+        "share with audiences",
+        "publish clips",
+        "publish videos",
+        "share clips",
+        "post videos",
+        "share with followers",
+        "publish to followers"
+      ]
+    },
+    {
+      "id": "on-demand-streaming",
+      "signals": [
+        "stream",
+        "streaming",
+        "stream videos",
+        "stream music",
+        "on-demand video",
+        "video on demand",
+        "stream clips",
+        "stream tracks"
+      ]
+    },
+    {
+      "id": "live-broadcast",
+      "signals": [
+        "livestream",
+        "live stream",
+        "live streams",
+        "live streaming",
+        "broadcast live",
+        "live broadcast",
+        "broadcast to followers",
+        "broadcast to viewers",
+        "broadcast to subscribers",
+        "go live",
+        "live to an audience"
+      ]
+    },
+    {
+      "id": "audio-playback",
+      "signals": [
+        "music",
+        "audio tracks",
+        "music player"
+      ]
+    }
+  ]
+}

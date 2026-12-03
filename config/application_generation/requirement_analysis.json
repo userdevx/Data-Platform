@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "enabled": true,
+  "triggers": [
+    "requirements_not_identified",
+    "multiple_routes_matched"
+  ],
+  "model_registry": "config/visual_model/registry.json",
+  "required_model_capability": "text_generation",
+  "processing_location": "local",
+  "model_ranking": "priority_descending_then_registry_order",
+  "request": {
+    "temperature": 0,
+    "seed": 7,
+    "num_ctx": 8192,
+    "num_predict": 512,
+    "think": false,
+    "keep_alive": "30m",
+    "timeout_seconds": 540
+  },
+  "retry": {
+    "max_attempts": 2,
+    "retry_on_http_status": [
+      500,
+      502,
+      503
+    ],
+    "delay_seconds": 15
+  },
+  "max_reason_characters": 400,
+  "evidence_directory": "var/application-generation",
+  "instructions": [
+    "You are the requirement analysis step of the DataWorc Builder.",
+    "Decide which registered application template should implement the user's requirements, and which registered capabilities the requirements explicitly need.",
+    "",
+    "Registered templates (choose only from these):",
+    "{templates}",
+    "",
+    "Registered capabilities (list one only when the requirements explicitly need it; do not add capabilities the user did not ask for):",
+    "{capabilities}",
+    "",
+    "Deterministic routing could not decide because: {trigger}",
+    "",
+    "If one listed template can implement the requirements, answer decision \"select\" with that template_id.",
+    "If no listed template can implement them, or the text does not ask for software, answer decision \"refuse\" with template_id \"none\" and state in reason what is missing.",
+    "Keep reason to one or two sentences. Answer only with JSON that matches the schema.",
+    "",
+    "User requirements:",
+    "{request}"
+  ],
+  "trigger_descriptions": {
+    "requirements_not_identified": "no registered route phrase, default phrase or capability phrase appears in the requirements",
+    "multiple_routes_matched": "the requirements match more than one registered route: {candidates}"
+  }
+}

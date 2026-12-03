@@ -4,5 +4,6 @@
   "adapter_module": "engine.application_generation.aider_adapter",
   "container_image": "docker.io/paulgauthier/aider:latest",
   "endpoint": "http://127.0.0.1:11434",
-  "seconds": 300
+  "seconds": 600,
+  "max_repair_attempts": 1
 }
