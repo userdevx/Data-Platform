@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "plan_record": {
+    "source": "application_engineering",
+    "category": "coding_execution",
+    "data_type": "file_plan",
+    "unit": "record"
+  },
+  "transition_record": {
+    "source": "application_engineering",
+    "category": "coding_execution",
+    "data_type": "file_task_transition",
+    "unit": "record"
+  },
+  "max_attempts_per_task": 3
+}
