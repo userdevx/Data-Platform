@@ -7,10 +7,18 @@ nothing by printing a fake test summary or exiting early. DataWorc also
 imports this module on the host, only for the names below, so the runner
 and the judge share one definition of the protocol."""
 
-import importlib
-import json
 import sys
-from pathlib import Path
+
+if __name__ == "__main__":
+    # Run as the runner, its own folder is the workspace under test. That folder
+    # comes off the import path before anything else is imported, so no workspace
+    # file can stand in for a module the runner itself uses; it is added back
+    # only to import the module under test, which must then come from it.
+    sys.path[:] = [entry for entry in sys.path if entry not in (__file__.rpartition("/")[0], "")]
+
+import importlib  # noqa: E402
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 RUNNER_NAME = "dataworc_acceptance_runner.py"
 CASE_INPUT = "dataworc_acceptance_case.json"

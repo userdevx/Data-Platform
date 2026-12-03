@@ -6,8 +6,15 @@ from __future__ import annotations
 
 import json
 import keyword
+import sys
 from pathlib import PurePosixPath
 from typing import Any
+
+from engine.application_engineering.acceptance_runner import RUNNER_NAME
+
+# Top-level names a planned file may not take: a standard library module, or
+# the runner itself, would make the import of the file under test ambiguous.
+RESERVED_MODULES = frozenset(sys.stdlib_module_names) | {PurePosixPath(RUNNER_NAME).stem}
 
 
 class AcceptanceCaseError(ValueError):
@@ -32,6 +39,8 @@ def module_of(file: str) -> str:
     parts = list(path.with_suffix("").parts)
     if path.suffix != ".py" or not parts or not all(_identifier(p) for p in parts):
         raise AcceptanceCaseError(f"Acceptance cases need an importable Python file, not {file!r}.")
+    if parts[0] in RESERVED_MODULES:
+        raise AcceptanceCaseError(f"{file!r} would be shadowed by, or shadow, the module {parts[0]!r}.")
     return ".".join(parts)
 
 

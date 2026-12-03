@@ -23,7 +23,7 @@
     "isolation_class": "kernel_emulation",
     "acceptance": {
       "stage": "test",
-      "runner_sha256": "4aca6411dd8fc2ff4ac235cd9193ae75230205209be387b54893dd9c0202d454"
+      "runner_sha256": "484aa4adeb4f2ce7b323e6894caf9601e370d43aed6d72981725757e0db51495"
     }
   }
 }

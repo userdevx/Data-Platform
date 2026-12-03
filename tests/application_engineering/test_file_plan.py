@@ -22,7 +22,8 @@ from engine.application_engineering.file_verification_settings import load_setti
 from engine.data_engine.record_writer import DataEngineRecordWriter
 from engine.query import QueryService
 from engine.storage.json_backend import LocalJsonStorageBackend
-from tests.application_engineering.acceptance_evidence import passing_evidence
+from engine.application_engineering.stage_evidence import index_runs, run_reasons
+from tests.application_engineering.acceptance_evidence import passing_evidence, write_runs
 
 ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = load_settings(ROOT)
@@ -71,6 +72,13 @@ def evidence(store, task_id, file, outcome, cases=None):
     value = build_value(task_id=task_id, file=file, agent_result={}, diff_audit=audit,
                         settings=FV, verification=verification)
     assert value["outcome"] == outcome
+    return record(store, value)
+
+
+def record(store, value, runs=True):
+    """Write a file_verification record, after the runtime's stage records for its runs."""
+    if runs:
+        write_runs(store[1], value.get("verification"))
     return write_record(store[1], value, FV)
 
 
@@ -133,6 +141,7 @@ def with_cases(task):
     [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": None}],
     [{"task_id": "t", "file": "page.html", "task": "x"}],
     [{"task_id": "t", "file": "app/my-page.py", "task": "x"}],
+    [{"task_id": "t", "file": "json.py", "task": "x"}],
     [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{"case_id": "c", "function": "f"}]}],
     [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{"case_id": "c", "function": "f()", "expected": 1}]}],
     [{"task_id": "t", "file": "a.py", "task": "x", "acceptance_cases": [{"case_id": " ", "function": "f", "expected": 1}]}],
@@ -198,7 +207,7 @@ def test_verified_record_without_sandbox_evidence_cannot_advance(store, plan):
     weak = build_value(task_id="t1", file="app/a.py", agent_result={}, settings=FV,
                        diff_audit={"passed": True, "after_sha256": AFTER_SHA}, verification=sandbox_proof())
     weak["verification"]["cases"][0]["step"]["runtime_kind"] = "podman"
-    write_record(store[1], weak, FV)  # outcome claims "verified"; the evidence says otherwise
+    record(store, weak)  # outcome claims "verified"; the evidence says otherwise
     with pytest.raises(rules.PlanTransitionError, match="does not support its outcome"):
         plan.conclude_current()
     assert statuses(plan) == ["current", "pending"]
@@ -211,7 +220,7 @@ def claimed(store, **changes):
                         verification=sandbox_proof())
     for key, change in changes.items():
         value[key] = change(value[key])
-    return write_record(store[1], value, FV)
+    return record(store, value)
 
 
 @pytest.mark.parametrize("changes", [
@@ -470,7 +479,7 @@ def test_verified_record_for_other_cases_or_file_cannot_advance(store, plan, kwa
     value = build_value(task_id="t1", file="app/a.py", agent_result={}, settings=FV,
                         diff_audit={"passed": True, "before_sha256": None, "after_sha256": AFTER_SHA},
                         verification=sandbox_proof("t1", **kwargs))
-    write_record(store[1], value, FV)
+    record(store, value)
     with pytest.raises(rules.PlanTransitionError, match="does not advance"):
         plan.conclude_current()
     with pytest.raises(rules.PlanTransitionError, match="cases_not_planned|not_for_this_file|does not support"):
@@ -486,4 +495,59 @@ def test_replay_refuses_a_transition_verified_by_other_cases(store, plan):
     forged(store, {"plan_id": "plan-1", "task_id": "t1", "file": "app/a.py", "action": "verified",
                    "from": "current", "to": "verified", "outcome": "verified", "evidence_record_id": other["id"]})
     with pytest.raises(rules.PlanTransitionError, match="cases_not_planned"):
+        plan.state()
+
+
+def verified_value(**changes):
+    value = build_value(task_id="t1", file="app/a.py", agent_result={}, settings=FV,
+                        diff_audit={"passed": True, "before_sha256": None, "after_sha256": AFTER_SHA},
+                        verification=sandbox_proof())
+    value.update(changes)
+    return value
+
+
+def test_verified_evidence_without_recorded_runs_is_not_evidence(store, plan):
+    """A record reporting runs the runtime never recorded cannot advance the plan."""
+    plan.start_next()
+    record(store, verified_value(), runs=False)
+    with pytest.raises(rules.PlanTransitionError, match="does not advance"):
+        plan.conclude_current()
+    assert statuses(plan) == ["current", "pending"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda run: run.update(stdout="DATAWORC_ACCEPTANCE_RESULT {\"ok\": true, \"value\": 3}\n"),
+    lambda run: run.update(exit_code=1),
+    lambda run: run.update(runtime_kind="podman"),
+    lambda run: run.update(requirement_id="another-case"),
+])
+def test_a_recorded_run_must_match_the_reported_run(store, plan, change):
+    plan.start_next()
+    value = verified_value()
+    case = value["verification"]["cases"][0]
+    run = {"application_id": "test-app", "requirement_id": case["case_id"], **case["step"]}
+    change(run)
+    forged(store, run, {"source": "application_engineering", "category": "application_engineering",
+                        "data_type": "test_result", "unit": "record"})
+    record(store, value, runs=False)
+    with pytest.raises(rules.PlanTransitionError, match="does not advance"):
+        plan.conclude_current()
+
+
+def test_a_run_recorded_after_its_evidence_does_not_back_it(store, plan):
+    plan.start_next()
+    value = verified_value()
+    stored = record(store, value, runs=False)
+    write_runs(store[1], value["verification"])
+    assert run_reasons(value, stored["id"], index_runs(store[0].get_all_records())) == ["case_a1_run_not_recorded"]
+    with pytest.raises(rules.PlanTransitionError, match="does not advance"):
+        plan.conclude_current()
+
+
+def test_replay_refuses_a_transition_backed_by_unrecorded_runs(store, plan):
+    plan.start_next()
+    unbacked = record(store, verified_value(), runs=False)
+    forged(store, {"plan_id": "plan-1", "task_id": "t1", "file": "app/a.py", "action": "verified",
+                   "from": "current", "to": "verified", "outcome": "verified", "evidence_record_id": unbacked["id"]})
+    with pytest.raises(rules.PlanTransitionError, match="run_not_recorded"):
         plan.state()

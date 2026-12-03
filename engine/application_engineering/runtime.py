@@ -47,6 +47,20 @@ _STAGE_DATA_TYPES = {
     "build": "build_result",
     "run": "runtime_verification",
 }
+_RECORD_SOURCE = "application_engineering"
+_RECORD_CATEGORY = "application_engineering"
+_RECORD_UNIT = "record"
+
+
+def stage_record_identity(stage: str) -> dict[str, str]:
+    """The Data Engine identity of the record this runtime writes for one
+    stage result, so others can find the runtime's own account of a run."""
+    return {
+        "source": _RECORD_SOURCE,
+        "category": _RECORD_CATEGORY,
+        "data_type": _STAGE_DATA_TYPES[stage],
+        "unit": _RECORD_UNIT,
+    }
 
 
 class ApplicationEngineeringError(
@@ -97,12 +111,8 @@ class ApplicationEngineeringRuntime:
         value: dict[str, Any],
     ) -> None:
         self.writer.write(
-            source=(
-                "application_engineering"
-            ),
-            category=(
-                "application_engineering"
-            ),
+            source=_RECORD_SOURCE,
+            category=_RECORD_CATEGORY,
             data_type=data_type,
             value={
                 "application_id": (
@@ -113,7 +123,7 @@ class ApplicationEngineeringRuntime:
                 ),
                 **value,
             },
-            unit="record",
+            unit=_RECORD_UNIT,
         )
 
     @staticmethod

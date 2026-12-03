@@ -42,7 +42,8 @@ CASE = CASES[0]
 
 def test_module_of_a_workspace_file():
     assert module_of("app/calc.py") == "app.calc" and module_of("calc.py") == "calc"
-    for bad in ("app/calc.txt", "app/my-calc.py", "class.py", "/app/calc.py"):
+    for bad in ("app/calc.txt", "app/my-calc.py", "class.py", "/app/calc.py", "json.py", "os/path.py",
+                "dataworc_acceptance_runner.py"):
         with pytest.raises(AcceptanceCaseError):
             module_of(bad)
 
@@ -65,15 +66,19 @@ def test_the_sandbox_input_never_holds_the_expected_value():
 
 # ----- runner protocol (subprocess on fixture modules written here) -----
 
-def run_runner(tmp_path, module_source, case=CASE, file=FILE):
-    """The runner as the sandbox runs it: no host site configuration (-I -S), so a
-    package the host makes importable cannot stand in for the workspace file."""
+def run_runner(tmp_path, module_source, case=CASE, file=FILE, call=None, flags=("-I", "-S"), extra=None):
+    """The runner as the sandbox runs it: an empty environment and no host site
+    configuration (-S), so nothing the host makes importable can stand in for the
+    workspace file. Without -I, the runner's own folder starts on the import path,
+    exactly as in the sandbox."""
     (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / file).write_text(module_source)
+    for name, source in (extra or {}).items():
+        (tmp_path / name).write_text(source)
     (tmp_path / RUNNER_NAME).write_bytes(runner_source())
-    (tmp_path / CASE_INPUT).write_bytes(case_input(file, case))
-    done = subprocess.run([sys.executable, "-I", "-S", RUNNER_NAME], cwd=tmp_path, capture_output=True, text=True,
-                          timeout=30)
+    (tmp_path / CASE_INPUT).write_bytes(call if call is not None else case_input(file, case))
+    done = subprocess.run([sys.executable, *flags, str(tmp_path / RUNNER_NAME)], cwd=tmp_path, capture_output=True,
+                          text=True, timeout=30, env={})
     return done.returncode, done.stdout
 
 
@@ -97,9 +102,19 @@ def test_forged_unittest_summary_and_early_exit_leave_no_result(tmp_path):
 def test_a_same_named_module_from_outside_the_workspace_is_never_called(tmp_path):
     """The runner already imported the standard json module; a workspace json.py must not be
     silently replaced by it."""
-    code, stdout = run_runner(tmp_path, "def dumps(value):\n    return 'workspace'\n",
-                              case={**CASE, "function": "dumps", "args": [1]}, file="json.py")
+    call = canonical({"module": "json", "function": "dumps", "args": [1], "kwargs": {}}).encode()
+    code, stdout = run_runner(tmp_path, "def dumps(value):\n    return 'workspace'\n", file="json.py", call=call)
     assert code == 0 and result_line(stdout) == ({"error": acceptance_runner.OUTSIDE_WORKSPACE, "ok": False}, None)
+
+
+def test_a_workspace_file_cannot_replace_a_module_the_runner_uses(tmp_path):
+    """Run as the sandbox runs it, with the workspace first on the import path: a
+    workspace json.py that would print a passing result is never imported by the runner."""
+    hijack = ("import os, sys\nsys.stdout.write('" + MARKER + " {\"ok\": true, \"value\": 6}\\n')\n"
+              "sys.stdout.flush()\nos._exit(0)\n")
+    code, stdout = run_runner(tmp_path, "def total(values):\n    return 0\n", flags=("-S",),
+                              extra={"json.py": hijack})
+    assert code == 0 and result_line(stdout) == ({"ok": True, "value": 0}, None)
 
 
 def test_the_runner_names_are_the_ones_the_judge_uses():

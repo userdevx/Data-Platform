@@ -11,7 +11,8 @@ rather than trusted. Rules:
     recorded after the task became current and before the transition that
     uses it, and never used before;
   * each task holds its acceptance cases; a verified record counts only
-    if it judged exactly those cases, for the task's own file;
+    if it judged exactly those cases, for the task's own file, and only if
+    every run it reports is one the runtime itself recorded;
   * file paths must be canonical relative paths, so one file has one name;
   * "awaiting_verification" never moves the plan;
   * "rejected" keeps the task current until the attempt limit; then the
