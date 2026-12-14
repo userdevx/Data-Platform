@@ -7,7 +7,7 @@ from typing import Any, Callable, Iterable, Protocol
 from .models import (
     CATEGORY_ARTIFACT,
     CATEGORY_JOB_STATE,
-    DATA_TYPE_IMAGE_ARTIFACT,
+    GENERATION_ARTIFACT_TYPES,
     DATA_TYPE_JOB_STATUS,
     GenerationJob,
     JobState,
@@ -116,10 +116,16 @@ class DataEngineJobRecordStore:
         if not clean_artifact_id:
             return None
 
-        for record in self._query_records(
-            CATEGORY_ARTIFACT,
-            DATA_TYPE_IMAGE_ARTIFACT,
-        ):
+        records = (
+            record
+            for data_type in GENERATION_ARTIFACT_TYPES
+            for record in self._query_records(
+                CATEGORY_ARTIFACT,
+                data_type,
+            )
+        )
+
+        for record in records:
             if not isinstance(
                 record,
                 dict,

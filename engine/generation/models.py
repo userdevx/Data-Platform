@@ -14,6 +14,19 @@ from uuid import uuid4
 IMAGE_GENERATION = "image_generation"
 IMAGE_TO_IMAGE = "image_to_image"
 
+EMOJI_GENERATION = "emoji_generation"
+
+TEXT_TO_VIDEO = "text_to_video"
+IMAGE_TO_VIDEO = "image_to_video"
+VIDEO_TO_VIDEO = "video_to_video"
+
+IMAGE_ANIMATION = "image_animation"
+VIDEO_CAMERA_CONTROL = "video_camera_control"
+VIDEO_LOOP = "video_loop"
+VIDEO_EXTENSION = "video_extension"
+VIDEO_INTERPOLATION = "video_interpolation"
+VIDEO_UPSCALING = "video_upscaling"
+
 RECORD_SOURCE = "intelligence_runtime"
 
 CATEGORY_JOB_STATE = "job_state"
@@ -21,6 +34,60 @@ CATEGORY_ARTIFACT = "generation_artifact"
 
 DATA_TYPE_JOB_STATUS = "generation_job_status"
 DATA_TYPE_IMAGE_ARTIFACT = "image_artifact"
+DATA_TYPE_VIDEO_ARTIFACT = "video_artifact"
+
+GENERATION_ARTIFACT_TYPES = (
+    DATA_TYPE_IMAGE_ARTIFACT,
+    DATA_TYPE_VIDEO_ARTIFACT,
+)
+
+VIDEO_ARTIFACT_CAPABILITIES = frozenset({
+    TEXT_TO_VIDEO,
+    IMAGE_TO_VIDEO,
+    VIDEO_TO_VIDEO,
+    IMAGE_ANIMATION,
+    VIDEO_CAMERA_CONTROL,
+    VIDEO_LOOP,
+    VIDEO_EXTENSION,
+    VIDEO_INTERPOLATION,
+    VIDEO_UPSCALING,
+})
+
+IMAGE_ARTIFACT_CAPABILITIES = frozenset({
+    IMAGE_GENERATION,
+    IMAGE_TO_IMAGE,
+    EMOJI_GENERATION,
+})
+
+
+def artifact_data_type(
+    capability: str,
+    mime_type: str,
+) -> str:
+
+    if capability in IMAGE_ARTIFACT_CAPABILITIES:
+        if mime_type not in {
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+        }:
+            raise ValueError(
+                "Unsupported image artifact MIME type."
+            )
+
+        return DATA_TYPE_IMAGE_ARTIFACT
+
+    if capability in VIDEO_ARTIFACT_CAPABILITIES:
+        if mime_type != "video/mp4":
+            raise ValueError(
+                "Unsupported video artifact MIME type."
+            )
+
+        return DATA_TYPE_VIDEO_ARTIFACT
+
+    raise ValueError(
+        f"Unsupported artifact capability: {capability}"
+    )
 
 UNIT_STATUS = "status"
 UNIT_ARTIFACT = "artifact"
@@ -309,7 +376,10 @@ def artifact_record(
     return {
         "source": RECORD_SOURCE,
         "category": CATEGORY_ARTIFACT,
-        "data_type": DATA_TYPE_IMAGE_ARTIFACT,
+        "data_type": artifact_data_type(
+            job.capability,
+            mime_type,
+        ),
         "value": value,
         "unit": UNIT_ARTIFACT,
     }
