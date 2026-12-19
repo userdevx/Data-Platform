@@ -264,6 +264,10 @@ class IntegrityProtectedRestrictedBackend(
 ):
     """Existing restricted storage with mandatory snapshot verification."""
 
+    @property
+    def account(self) -> str:
+        return self._checkpoint.account
+
     def __init__(
         self,
         directory: str | Path,

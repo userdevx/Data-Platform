@@ -17,7 +17,16 @@ from engine.accounts.password_hasher import PasswordHasher
 from engine.models import DataRecord
 from engine.storage.restricted import RestrictedJsonStorageBackend
 from engine.storage.record_encryption import RecordEncryption
-from engine.storage.restricted_keys import RestrictedKeyManager
+from engine.storage.restricted_keys import (
+    RestrictedKeyError,
+    RestrictedKeyManager,
+)
+from engine.storage.restricted_integrity import (
+    IntegrityProtectedRestrictedBackend,
+)
+from engine.storage.versioned_keys import (
+    VersionedRestrictedKeyManager,
+)
 
 
 CATEGORY = "account"
@@ -67,7 +76,9 @@ class CredentialRepository:
     def __init__(
         self,
         backend: RestrictedJsonStorageBackend,
-        encryption: RecordEncryption,
+        encryption: RecordEncryption | None,
+        *,
+        key_manager: VersionedRestrictedKeyManager | None = None,
     ):
         if not isinstance(
             backend,
@@ -77,16 +88,41 @@ class CredentialRepository:
                 "Restricted Data Engine storage required"
             )
 
-        if not isinstance(
-            encryption,
-            RecordEncryption,
-        ):
-            raise CredentialRepositoryError(
-                "Authenticated encryption required"
-            )
+        if key_manager is None:
+            if not isinstance(encryption, RecordEncryption):
+                raise CredentialRepositoryError(
+                    "Authenticated encryption required"
+                )
+        else:
+            if encryption is not None:
+                raise CredentialRepositoryError(
+                    "Conflicting encryption configuration"
+                )
+
+            if not isinstance(
+                key_manager,
+                VersionedRestrictedKeyManager,
+            ):
+                raise CredentialRepositoryError(
+                    "Persistent versioned key manager required"
+                )
+
+            if not isinstance(
+                backend,
+                IntegrityProtectedRestrictedBackend,
+            ):
+                raise CredentialRepositoryError(
+                    "Integrity-protected storage required"
+                )
+
+            if backend.account != key_manager.account:
+                raise CredentialRepositoryError(
+                    "Storage and encryption account mismatch"
+                )
 
         self._backend = backend
         self._encryption = encryption
+        self._key_manager = key_manager
         self._hasher = PasswordHasher()
 
     @classmethod
@@ -99,6 +135,31 @@ class CredentialRepository:
             backend,
             key_manager.encryption(),
         )
+
+    @classmethod
+    def from_versioned_key_manager(
+        cls,
+        backend: IntegrityProtectedRestrictedBackend,
+        key_manager: VersionedRestrictedKeyManager,
+    ):
+        return cls(
+            backend,
+            None,
+            key_manager=key_manager,
+        )
+
+    def _transaction_encryption(self) -> RecordEncryption:
+        """Resolve encryption while the storage transaction holds its lock."""
+
+        if self._key_manager is None:
+            return self._encryption
+
+        try:
+            return self._key_manager.encryption()
+        except RestrictedKeyError:
+            raise CredentialUnavailableError(
+                "Credential encryption unavailable"
+            ) from None
 
     @staticmethod
     def _validate_user_id(user_id):
@@ -145,7 +206,7 @@ class CredentialRepository:
 
         return hashlib.sha256(encoded).hexdigest()
 
-    def _decode(self, record, user_id):
+    def _decode(self, record, user_id, encryption):
         context = self._context(user_id)
 
         try:
@@ -155,7 +216,7 @@ class CredentialRepository:
             ):
                 raise ValueError("Invalid record context")
 
-            value = self._encryption.decrypt(
+            value = encryption.decrypt(
                 record["value"],
                 context=context,
             )
@@ -252,7 +313,7 @@ class CredentialRepository:
                 "Credential unavailable or invalid"
             ) from None
 
-    def _current(self, records, user_id):
+    def _current(self, records, user_id, encryption):
         matches = self._matching_records(records, user_id)
 
         if not matches:
@@ -264,7 +325,7 @@ class CredentialRepository:
         previous_revision = None
 
         for expected, record in enumerate(matches, start=1):
-            current = self._decode(record, user_id)
+            current = self._decode(record, user_id, encryption)
 
             if current.revision != expected:
                 raise CredentialUnavailableError(
@@ -295,13 +356,15 @@ class CredentialRepository:
         status,
         verifier,
         previous_record=None,
+        *,
+        encryption: RecordEncryption,
     ):
         identifier = max(
             (record["id"] for record in records),
             default=0,
         ) + 1
 
-        encrypted = self._encryption.encrypt(
+        encrypted = encryption.encrypt(
             {
                 "schema_version": 2,
                 "revision": revision,
@@ -338,6 +401,7 @@ class CredentialRepository:
         verifier = self._hasher.hash_password(password)
 
         def transaction(records):
+            encryption = self._transaction_encryption()
             if self._matching_records(records, user_id):
                 raise CredentialAlreadyExistsError(
                     "Credential already exists"
@@ -346,6 +410,7 @@ class CredentialRepository:
             return self._append(
                 records,
                 context,
+                encryption=encryption,
                 revision=1,
                 status="active",
                 verifier=verifier,
@@ -357,7 +422,8 @@ class CredentialRepository:
         self._validate_user_id(user_id)
 
         def transaction(records):
-            _, current = self._current(records, user_id)
+            encryption = self._transaction_encryption()
+            _, current = self._current(records, user_id, encryption)
 
             if current.status != "active":
                 raise CredentialUnavailableError(
@@ -388,7 +454,8 @@ class CredentialRepository:
         verifier = self._hasher.hash_password(password)
 
         def transaction(records):
-            previous, current = self._current(records, user_id)
+            encryption = self._transaction_encryption()
+            previous, current = self._current(records, user_id, encryption)
 
             if current.status != "active":
                 raise CredentialUnavailableError(
@@ -403,6 +470,7 @@ class CredentialRepository:
             return self._append(
                 records,
                 context,
+                encryption=encryption,
                 revision=current.revision + 1,
                 status="active",
                 verifier=verifier,
@@ -423,7 +491,8 @@ class CredentialRepository:
         self._validate_expected_revision(expected_revision)
 
         def transaction(records):
-            previous, current = self._current(records, user_id)
+            encryption = self._transaction_encryption()
+            previous, current = self._current(records, user_id, encryption)
 
             if current.status != "active":
                 raise CredentialUnavailableError(
@@ -438,6 +507,7 @@ class CredentialRepository:
             return self._append(
                 records,
                 context,
+                encryption=encryption,
                 revision=current.revision + 1,
                 status="revoked",
                 verifier=None,

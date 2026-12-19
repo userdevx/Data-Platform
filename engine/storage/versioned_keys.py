@@ -66,6 +66,10 @@ class VersionedRestrictedKeyManager:
             keys=frozenset({VERSIONED_KEY}),
         )
 
+    @property
+    def account(self) -> str:
+        return self._account
+
     @staticmethod
     def _validate_key_id(key_id):
         if (
