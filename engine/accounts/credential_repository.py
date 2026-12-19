@@ -8,6 +8,8 @@ to the Account Engine, not the persistence layer.
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 
 from dataclasses import dataclass, field
 
@@ -40,11 +42,23 @@ class CredentialUnavailableError(CredentialRepositoryError):
     """Credential unavailable or invalid."""
 
 
+class CredentialConflictError(CredentialRepositoryError):
+    """Credential revision conflict."""
+
+
 @dataclass(frozen=True)
 class PasswordCredential:
     user_id: str
     revision: int
     verifier: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _CredentialRevision:
+    revision: int
+    status: str
+    verifier: str | None = field(repr=False)
+    previous_digest: str | None = None
 
 
 class CredentialRepository:
@@ -119,6 +133,18 @@ class CredentialRepository:
             )
         ]
 
+    @staticmethod
+    def _digest(record):
+        encoded = json.dumps(
+            record,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+
+        return hashlib.sha256(encoded).hexdigest()
+
     def _decode(self, record, user_id):
         context = self._context(user_id)
 
@@ -134,30 +160,91 @@ class CredentialRepository:
                 context=context,
             )
 
-            if (
-                type(value) is not dict
-                or set(value) != {
+            if type(value) is not dict:
+                raise ValueError("Invalid credential payload")
+
+            version = value.get("schema_version")
+
+            if type(version) is not int:
+                raise ValueError("Invalid schema version")
+
+            if version == 1:
+                if set(value) != {
                     "schema_version",
                     "revision",
                     "record_id",
                     "verifier",
-                }
-                or type(value["schema_version"]) is not int
-                or value["schema_version"] != 1
-                or type(value["revision"]) is not int
-                or value["revision"] != 1
+                }:
+                    raise ValueError("Invalid legacy credential")
+
+                if (
+                    type(value["revision"]) is not int
+                    or value["revision"] != 1
+                ):
+                    raise ValueError("Invalid legacy revision")
+
+                status = "active"
+                previous_digest = None
+
+            elif version == 2:
+                if set(value) != {
+                    "schema_version",
+                    "revision",
+                    "record_id",
+                    "status",
+                    "verifier",
+                    "previous_digest",
+                }:
+                    raise ValueError("Invalid credential fields")
+
+                status = value["status"]
+                previous_digest = value["previous_digest"]
+
+                if status not in ("active", "revoked"):
+                    raise ValueError("Invalid credential status")
+
+            else:
+                raise ValueError("Unsupported credential schema")
+
+            revision = value["revision"]
+
+            if (
+                type(revision) is not int
+                or revision < 1
                 or type(value["record_id"]) is not int
                 or value["record_id"] != record["id"]
-                or not self._hasher.is_valid_hash(
-                    value["verifier"]
-                )
             ):
-                raise ValueError("Invalid credential record")
+                raise ValueError("Invalid credential identity")
 
-            return PasswordCredential(
-                user_id=user_id,
-                revision=value["revision"],
-                verifier=value["verifier"],
+            if revision == 1:
+                if previous_digest is not None:
+                    raise ValueError("Unexpected predecessor")
+
+                if status != "active":
+                    raise ValueError("Invalid initial status")
+            else:
+                if (
+                    type(previous_digest) is not str
+                    or re.fullmatch(
+                        r"[0-9a-f]{64}",
+                        previous_digest,
+                    ) is None
+                ):
+                    raise ValueError("Invalid predecessor digest")
+
+            verifier = value["verifier"]
+
+            if status == "active":
+                if not self._hasher.is_valid_hash(verifier):
+                    raise ValueError("Invalid verifier")
+            elif verifier is not None:
+                raise ValueError("Revoked credential has verifier")
+
+            return _CredentialRevision(
+                revision=revision,
+                status=status,
+                verifier=verifier,
+                previous_digest=previous_digest,
             )
 
         except Exception:
@@ -165,17 +252,89 @@ class CredentialRepository:
                 "Credential unavailable or invalid"
             ) from None
 
-    def enroll(
+    def _current(self, records, user_id):
+        matches = self._matching_records(records, user_id)
+
+        if not matches:
+            raise CredentialUnavailableError(
+                "Credential unavailable or invalid"
+            )
+
+        previous_record = None
+        previous_revision = None
+
+        for expected, record in enumerate(matches, start=1):
+            current = self._decode(record, user_id)
+
+            if current.revision != expected:
+                raise CredentialUnavailableError(
+                    "Invalid credential history"
+                )
+
+            if previous_record is not None:
+                if (
+                    record["id"] <= previous_record["id"]
+                    or previous_revision.status != "active"
+                    or current.previous_digest
+                    != self._digest(previous_record)
+                ):
+                    raise CredentialUnavailableError(
+                        "Invalid credential history"
+                    )
+
+            previous_record = record
+            previous_revision = current
+
+        return previous_record, previous_revision
+
+    def _append(
         self,
-        user_id: str,
-        password: str,
-    ) -> int:
-        """Persist an initial credential without overwriting one."""
+        records,
+        context,
+        revision,
+        status,
+        verifier,
+        previous_record=None,
+    ):
+        identifier = max(
+            (record["id"] for record in records),
+            default=0,
+        ) + 1
 
+        encrypted = self._encryption.encrypt(
+            {
+                "schema_version": 2,
+                "revision": revision,
+                "record_id": identifier,
+                "status": status,
+                "verifier": verifier,
+                "previous_digest": (
+                    self._digest(previous_record)
+                    if previous_record is not None
+                    else None
+                ),
+            },
+            context=context,
+        )
+
+        record = DataRecord.create(
+            id=identifier,
+            value=encrypted,
+            **context,
+        ).to_dict()
+
+        records.append(record)
+        return revision
+
+    @staticmethod
+    def _validate_expected_revision(revision):
+        if type(revision) is not int or revision < 1:
+            raise CredentialRepositoryError(
+                "Invalid expected credential revision"
+            )
+
+    def enroll(self, user_id: str, password: str) -> int:
         context = self._context(user_id)
-
-        # Expensive password hashing occurs outside the
-        # Data Engine transaction lock.
         verifier = self._hasher.hash_password(password)
 
         def transaction(records):
@@ -184,55 +343,105 @@ class CredentialRepository:
                     "Credential already exists"
                 )
 
-            identifier = max(
-                (record["id"] for record in records),
-                default=0,
-            ) + 1
-
-            encrypted = self._encryption.encrypt(
-                {
-                    "schema_version": 1,
-                    "revision": 1,
-                    "record_id": identifier,
-                    "verifier": verifier,
-                },
-                context=context,
+            return self._append(
+                records,
+                context,
+                revision=1,
+                status="active",
+                verifier=verifier,
             )
-
-            record = DataRecord.create(
-                id=identifier,
-                value=encrypted,
-                **context,
-            ).to_dict()
-
-            records.append(record)
-
-            return 1
 
         return self._backend.transact_records(transaction)
 
-    def get(
-        self,
-        user_id: str,
-    ) -> PasswordCredential:
-        """Retrieve a validated verifier for trusted internal use."""
-
+    def get(self, user_id: str) -> PasswordCredential:
         self._validate_user_id(user_id)
 
         def transaction(records):
-            matches = self._matching_records(
-                records,
-                user_id,
-            )
+            _, current = self._current(records, user_id)
 
-            if len(matches) != 1:
+            if current.status != "active":
                 raise CredentialUnavailableError(
                     "Credential unavailable or invalid"
                 )
 
-            return self._decode(
-                matches[0],
-                user_id,
+            return PasswordCredential(
+                user_id=user_id,
+                revision=current.revision,
+                verifier=current.verifier,
+            )
+
+        return self._backend.transact_records(transaction)
+
+    def replace(
+        self,
+        user_id: str,
+        password: str,
+        *,
+        expected_revision: int,
+    ) -> int:
+        """Trusted replacement; authorization belongs to Account Engine."""
+
+        context = self._context(user_id)
+        self._validate_expected_revision(expected_revision)
+
+        # Expensive hashing remains outside the transaction lock.
+        verifier = self._hasher.hash_password(password)
+
+        def transaction(records):
+            previous, current = self._current(records, user_id)
+
+            if current.status != "active":
+                raise CredentialUnavailableError(
+                    "Credential unavailable or invalid"
+                )
+
+            if current.revision != expected_revision:
+                raise CredentialConflictError(
+                    "Credential revision conflict"
+                )
+
+            return self._append(
+                records,
+                context,
+                revision=current.revision + 1,
+                status="active",
+                verifier=verifier,
+                previous_record=previous,
+            )
+
+        return self._backend.transact_records(transaction)
+
+    def revoke(
+        self,
+        user_id: str,
+        *,
+        expected_revision: int,
+    ) -> int:
+        """Invalidate the active credential without deleting history."""
+
+        context = self._context(user_id)
+        self._validate_expected_revision(expected_revision)
+
+        def transaction(records):
+            previous, current = self._current(records, user_id)
+
+            if current.status != "active":
+                raise CredentialUnavailableError(
+                    "Credential unavailable or invalid"
+                )
+
+            if current.revision != expected_revision:
+                raise CredentialConflictError(
+                    "Credential revision conflict"
+                )
+
+            return self._append(
+                records,
+                context,
+                revision=current.revision + 1,
+                status="revoked",
+                verifier=None,
+                previous_record=previous,
             )
 
         return self._backend.transact_records(transaction)
