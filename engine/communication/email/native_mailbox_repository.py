@@ -553,6 +553,29 @@ class NativeMailboxRepository:
         folder="inbox",
         delivery_id=None,
     ):
+        return self._transact(
+            lambda records, cipher: self._store_in_transaction(
+                records,
+                cipher,
+                owner=owner,
+                recipient=recipient,
+                raw=raw,
+                folder=folder,
+                delivery_id=delivery_id,
+            )
+        )
+
+    def _store_in_transaction(
+        self,
+        records,
+        cipher,
+        *,
+        owner,
+        recipient,
+        raw,
+        folder="inbox",
+        delivery_id=None,
+    ):
         _require_owner(owner)
         _require_folder(folder)
 
@@ -571,115 +594,112 @@ class NativeMailboxRepository:
 
         digest = hashlib.sha256(raw).hexdigest()
 
-        def transaction(records, cipher):
-            if self._mailboxes(
-                records,
-                cipher,
-            ).get(owner) != recipient:
-                raise MailboxRejectedError(
-                    "Mailbox ownership mismatch"
-                )
-
-            messages = self._messages(
-                records,
-                cipher,
-                owner,
+        if self._mailboxes(
+            records,
+            cipher,
+        ).get(owner) != recipient:
+            raise MailboxRejectedError(
+                "Mailbox ownership mismatch"
             )
 
-            if delivery_id is not None:
-                matches = [
-                    value
-                    for value in messages.values()
-                    if value["delivery_id"] == delivery_id
-                ]
+        messages = self._messages(
+            records,
+            cipher,
+            owner,
+        )
 
-                if matches:
-                    if (
-                        len(matches) != 1
-                        or matches[0]["digest"] != digest
-                        or matches[0]["recipient"] != recipient
-                    ):
-                        raise MailboxConflictError(
-                            "Conflicting delivery identifier"
-                        )
-
-                    return self._summary(matches[0])
-
-            used = sum(
-                value["size"]
+        if delivery_id is not None:
+            matches = [
+                value
                 for value in messages.values()
-            )
-
-            if (
-                used + len(raw) > self._quota_bytes
-                or len(messages) >= MAX_MAILBOX_MESSAGES
-            ):
-                raise MailboxQuotaError(
-                    "Mailbox quota exceeded"
-                )
-
-            message_id = "mail_" + uuid4().hex
-
-            if any(
-                record.get("source") == message_id
-                for record in records
-            ):
-                raise MailboxConflictError(
-                    "Message identifier conflict"
-                )
-
-            chunks = [
-                raw[index:index + CHUNK_BYTES]
-                for index in range(
-                    0,
-                    len(raw),
-                    CHUNK_BYTES,
-                )
+                if value["delivery_id"] == delivery_id
             ]
 
-            metadata = {
-                "message_id": message_id,
-                "delivery_id": delivery_id,
-                "recipient": recipient,
-                **headers,
-                "folder": folder,
-                "read": False,
-                "starred": False,
-                "size": len(raw),
-                "digest": digest,
-                "chunks": len(chunks),
-                "received_at": datetime.now(
-                    timezone.utc
-                ).isoformat(),
-                "revision": 1,
-            }
+            if matches:
+                if (
+                    len(matches) != 1
+                    or matches[0]["digest"] != digest
+                    or matches[0]["recipient"] != recipient
+                ):
+                    raise MailboxConflictError(
+                        "Conflicting delivery identifier"
+                    )
 
+                return self._summary(matches[0])
+
+        used = sum(
+            value["size"]
+            for value in messages.values()
+        )
+
+        if (
+            used + len(raw) > self._quota_bytes
+            or len(messages) >= MAX_MAILBOX_MESSAGES
+        ):
+            raise MailboxQuotaError(
+                "Mailbox quota exceeded"
+            )
+
+        message_id = "mail_" + uuid4().hex
+
+        if any(
+            record.get("source") == message_id
+            for record in records
+        ):
+            raise MailboxConflictError(
+                "Message identifier conflict"
+            )
+
+        chunks = [
+            raw[index:index + CHUNK_BYTES]
+            for index in range(
+                0,
+                len(raw),
+                CHUNK_BYTES,
+            )
+        ]
+
+        metadata = {
+            "message_id": message_id,
+            "delivery_id": delivery_id,
+            "recipient": recipient,
+            **headers,
+            "folder": folder,
+            "read": False,
+            "starred": False,
+            "size": len(raw),
+            "digest": digest,
+            "chunks": len(chunks),
+            "received_at": datetime.now(
+                timezone.utc
+            ).isoformat(),
+            "revision": 1,
+        }
+
+        self._append(
+            records,
+            cipher,
+            owner,
+            MESSAGE_TYPE,
+            metadata,
+        )
+
+        for index, chunk in enumerate(chunks):
             self._append(
                 records,
                 cipher,
-                owner,
-                MESSAGE_TYPE,
-                metadata,
+                message_id,
+                CHUNK_TYPE,
+                {
+                    "owner": owner,
+                    "index": index,
+                    "content": base64.b64encode(
+                        chunk
+                    ).decode("ascii"),
+                },
             )
 
-            for index, chunk in enumerate(chunks):
-                self._append(
-                    records,
-                    cipher,
-                    message_id,
-                    CHUNK_TYPE,
-                    {
-                        "owner": owner,
-                        "index": index,
-                        "content": base64.b64encode(
-                            chunk
-                        ).decode("ascii"),
-                    },
-                )
-
-            return self._summary(metadata)
-
-        return self._transact(transaction)
+        return self._summary(metadata)
 
     def list_messages(
         self,
@@ -737,90 +757,103 @@ class NativeMailboxRepository:
         return self._transact(transaction)
 
     def retrieve(self, owner, message_id):
-        _require_owner(owner)
-        _require_message_id(message_id)
-
-        def transaction(records, cipher):
-            metadata = self._messages(
+        return self._transact(
+            lambda records, cipher: self._retrieve_in_transaction(
                 records,
                 cipher,
                 owner,
-            ).get(message_id)
-
-            if metadata is None:
-                raise MailboxRejectedError(
-                    "Message unavailable"
-                )
-
-            chunks = {}
-
-            for _, value in self._read_records(
-                records,
-                cipher,
-                CHUNK_TYPE,
                 message_id,
-            ):
-                if (
-                    set(value) != {
-                        "owner",
-                        "index",
-                        "content",
-                    }
-                    or value["owner"] != owner
-                    or type(value["index"]) is not int
-                    or not 0 <= value["index"] < metadata["chunks"]
-                    or value["index"] in chunks
-                    or type(value["content"]) is not str
-                ):
-                    raise MailboxRejectedError(
-                        "Invalid message chunk"
-                    )
+            )
+        )
 
-                try:
-                    chunk = base64.b64decode(
-                        value["content"],
-                        validate=True,
-                    )
-                except (
-                    ValueError,
-                    binascii.Error,
-                ):
-                    raise MailboxRejectedError(
-                        "Invalid message encoding"
-                    ) from None
+    def _retrieve_in_transaction(
+        self,
+        records,
+        cipher,
+        owner,
+        message_id,
+    ):
+        _require_owner(owner)
+        _require_message_id(message_id)
 
-                if not 0 < len(chunk) <= CHUNK_BYTES:
-                    raise MailboxRejectedError(
-                        "Invalid message chunk size"
-                    )
+        metadata = self._messages(
+            records,
+            cipher,
+            owner,
+        ).get(message_id)
 
-                chunks[value["index"]] = chunk
-
-            if len(chunks) != metadata["chunks"]:
-                raise MailboxRejectedError(
-                    "Incomplete message content"
-                )
-
-            raw = b"".join(
-                chunks[index]
-                for index in range(metadata["chunks"])
+        if metadata is None:
+            raise MailboxRejectedError(
+                "Message unavailable"
             )
 
+        chunks = {}
+
+        for _, value in self._read_records(
+            records,
+            cipher,
+            CHUNK_TYPE,
+            message_id,
+        ):
             if (
-                len(raw) != metadata["size"]
-                or hashlib.sha256(raw).hexdigest()
-                != metadata["digest"]
+                set(value) != {
+                    "owner",
+                    "index",
+                    "content",
+                }
+                or value["owner"] != owner
+                or type(value["index"]) is not int
+                or not 0 <= value["index"] < metadata["chunks"]
+                or value["index"] in chunks
+                or type(value["content"]) is not str
             ):
                 raise MailboxRejectedError(
-                    "Message integrity verification failed"
+                    "Invalid message chunk"
                 )
 
-            return MessageContent(
-                summary=self._summary(metadata),
-                raw=raw,
+            try:
+                chunk = base64.b64decode(
+                    value["content"],
+                    validate=True,
+                )
+            except (
+                ValueError,
+                binascii.Error,
+            ):
+                raise MailboxRejectedError(
+                    "Invalid message encoding"
+                ) from None
+
+            if not 0 < len(chunk) <= CHUNK_BYTES:
+                raise MailboxRejectedError(
+                    "Invalid message chunk size"
+                )
+
+            chunks[value["index"]] = chunk
+
+        if len(chunks) != metadata["chunks"]:
+            raise MailboxRejectedError(
+                "Incomplete message content"
             )
 
-        return self._transact(transaction)
+        raw = b"".join(
+            chunks[index]
+            for index in range(metadata["chunks"])
+        )
+
+        if (
+            len(raw) != metadata["size"]
+            or hashlib.sha256(raw).hexdigest()
+            != metadata["digest"]
+        ):
+            raise MailboxRejectedError(
+                "Message integrity verification failed"
+            )
+
+        return MessageContent(
+            summary=self._summary(metadata),
+            raw=raw,
+        )
 
     def update(
         self,

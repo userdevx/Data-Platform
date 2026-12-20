@@ -574,3 +574,693 @@ def test_disabled_recipient(environment):
 
     with pytest.raises(MailboxRejectedError):
         deliver(env)
+
+
+import time
+
+from engine.communication.email.native_submission import (
+    Attachment,
+    DELIVERED,
+    FAILED,
+    MAX_ATTEMPTS,
+    PENDING,
+    RETRY,
+    NativeMailSubmissionService,
+)
+
+
+class QueueClock:
+    def __init__(self):
+        self.now = int(time.time())
+
+    def __call__(self):
+        return self.now
+
+
+def request_id():
+    return "submission_" + uuid4().hex
+
+
+def open_submission(
+    env,
+    *,
+    clock=None,
+    backend=None,
+    quota_bytes=None,
+):
+    options = {}
+
+    if quota_bytes is not None:
+        options["quota_bytes"] = quota_bytes
+
+    return NativeMailSubmissionService(
+        profile_backend=env.profiles,
+        credential_backend=(
+            env.protected
+            if backend is None
+            else backend
+        ),
+        password_rules=env.rules,
+        domain="dataworc.com",
+        clock=clock or QueueClock(),
+        **options,
+    )
+
+
+def submit_message(
+    service,
+    env,
+    recipient,
+    identifier=None,
+    **overrides,
+):
+    options = {
+        "request_id": identifier or request_id(),
+        "recipients": [recipient],
+        "subject": "DataWorc local submission",
+        "text": "Native email delivery verification.",
+    }
+
+    options.update(overrides)
+
+    return service.submit(
+        env.token,
+        **options,
+    )
+
+
+def test_native_composition_and_local_sending(environment):
+    env = environment
+
+    _, recipient_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+    )
+
+    assert receipt.deliveries[0].status == PENDING
+
+    assert env.mailbox.list_messages(
+        recipient_token
+    ) == []
+
+    assert len(
+        env.mailbox.list_messages(
+            env.token,
+            "sent",
+        )
+    ) == 1
+
+    assert service.process_due() == 1
+
+    inbox = env.mailbox.list_messages(
+        recipient_token
+    )
+
+    assert len(inbox) == 1
+
+    incoming = env.mailbox.retrieve(
+        recipient_token,
+        inbox[0].message_id,
+    )
+
+    sent = env.mailbox.retrieve(
+        env.token,
+        receipt.sent_message_id,
+    )
+
+    assert incoming.raw == sent.raw
+
+    parsed = BytesParser(
+        policy=policy.default
+    ).parsebytes(incoming.raw)
+
+    assert str(parsed["From"]) == env.address
+    assert str(parsed["To"]) == recipient
+
+    assert service.status(
+        env.token,
+        receipt.request_id,
+    ).deliveries[0].status == DELIVERED
+
+
+def test_submission_idempotency(environment):
+    env = environment
+
+    _, _, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    clock = QueueClock()
+
+    service = open_submission(
+        env,
+        clock=clock,
+    )
+
+    identifier = request_id()
+
+    first = submit_message(
+        service,
+        env,
+        recipient,
+        identifier,
+    )
+
+    clock.now += 10
+
+    second = submit_message(
+        service,
+        env,
+        recipient,
+        identifier,
+    )
+
+    assert first == second
+
+    assert len(
+        env.mailbox.list_messages(
+            env.token,
+            "sent",
+        )
+    ) == 1
+
+    with pytest.raises(MailboxConflictError):
+        submit_message(
+            service,
+            env,
+            recipient,
+            identifier,
+            text="Changed message",
+        )
+
+    assert service.process_due() == 1
+
+    assert submit_message(
+        service,
+        env,
+        recipient,
+        identifier,
+    ).deliveries[0].status == DELIVERED
+
+    assert service.process_due() == 0
+
+
+def test_multiple_local_recipients(environment):
+    env = environment
+
+    _, other_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+        recipients=[
+            recipient,
+            env.address,
+        ],
+    )
+
+    assert len(receipt.deliveries) == 2
+
+    assert service.process_due() == 2
+
+    assert len(
+        env.mailbox.list_messages(other_token)
+    ) == 1
+
+    assert len(
+        env.mailbox.list_messages(env.token)
+    ) == 1
+
+    result = service.status(
+        env.token,
+        receipt.request_id,
+    )
+
+    assert all(
+        item.status == DELIVERED
+        for item in result.deliveries
+    )
+
+
+def test_external_relay_and_invalid_headers_rejected(
+    environment,
+):
+    env = environment
+
+    service = open_submission(env)
+
+    attempts = [
+        {
+            "recipients": [
+                "external@example.test"
+            ],
+        },
+        {
+            "recipients": [
+                "unknown@dataworc.com"
+            ],
+        },
+        {
+            "subject": (
+                "Subject\r\nBcc: external@example.test"
+            ),
+        },
+        {
+            "recipients": [
+                env.address,
+                env.address.upper(),
+            ],
+        },
+    ]
+
+    for overrides in attempts:
+        with pytest.raises(MailboxRejectedError):
+            submit_message(
+                service,
+                env,
+                env.address,
+                **overrides,
+            )
+
+    assert env.mailbox.list_messages(
+        env.token,
+        "sent",
+    ) == []
+
+    assert service.process_due() == 0
+
+
+def test_delivery_queue_survives_reopen_and_rotation(
+    environment,
+):
+    env = environment
+
+    _, recipient_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+    )
+
+    before = env.manager.status()
+
+    env.manager.rotate(
+        env.protected,
+        expected_generation=before["generation"],
+        expected_active_key_id=before["active_key_id"],
+    )
+
+    reopened = (
+        IntegrityProtectedRestrictedBackend(
+            env.protected.directory,
+            account=env.protected.account,
+        )
+    )
+
+    recovered = open_submission(
+        env,
+        backend=reopened,
+    )
+
+    assert recovered.process_due() == 1
+
+    assert recovered.status(
+        env.token,
+        receipt.request_id,
+    ).deliveries[0].status == DELIVERED
+
+    assert len(
+        env.mailbox.list_messages(
+            recipient_token
+        )
+    ) == 1
+
+
+def prepare_quota_retry(env):
+    _, recipient_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    clock = QueueClock()
+
+    service = open_submission(
+        env,
+        clock=clock,
+    )
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+    )
+
+    env.mailbox.deliver_local(
+        recipient,
+        RAW,
+        delivery_id=delivery_id(),
+    )
+
+    sent = env.mailbox.retrieve(
+        env.token,
+        receipt.sent_message_id,
+    )
+
+    limited = open_submission(
+        env,
+        clock=clock,
+        quota_bytes=len(sent.raw),
+    )
+
+    return (
+        clock,
+        service,
+        limited,
+        receipt,
+        recipient_token,
+    )
+
+
+def test_delivery_retry_and_recovery(environment):
+    env = environment
+
+    (
+        clock,
+        service,
+        limited,
+        receipt,
+        recipient_token,
+    ) = prepare_quota_retry(env)
+
+    assert limited.process_due() == 1
+
+    status = limited.status(
+        env.token,
+        receipt.request_id,
+    ).deliveries[0]
+
+    assert status.status == RETRY
+    assert status.attempts == 1
+    assert status.last_error == "mailbox_quota"
+
+    assert limited.process_due() == 0
+
+    clock.now = status.next_attempt_at
+
+    # The larger configured mailbox quota permits
+    # the persisted delivery to succeed on retry.
+    assert service.process_due() == 1
+
+    recovered = service.status(
+        env.token,
+        receipt.request_id,
+    ).deliveries[0]
+
+    assert recovered.status == DELIVERED
+    assert recovered.attempts == 2
+
+    assert len(
+        env.mailbox.list_messages(
+            recipient_token
+        )
+    ) == 2
+
+
+def test_delivery_retry_exhaustion(environment):
+    env = environment
+
+    (
+        clock,
+        _,
+        limited,
+        receipt,
+        recipient_token,
+    ) = prepare_quota_retry(env)
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        assert limited.process_due() == 1
+
+        status = limited.status(
+            env.token,
+            receipt.request_id,
+        ).deliveries[0]
+
+        assert status.attempts == attempt
+
+        if attempt < MAX_ATTEMPTS:
+            assert status.status == RETRY
+
+            clock.now = status.next_attempt_at
+
+        else:
+            assert status.status == FAILED
+            assert status.next_attempt_at is None
+
+    assert limited.process_due() == 0
+
+    assert len(
+        env.mailbox.list_messages(
+            recipient_token
+        )
+    ) == 1
+
+
+def test_disabled_recipient_fails_queued_delivery(
+    environment,
+):
+    env = environment
+
+    recipient_account, _, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+    )
+
+    env.accounts.rebuild_indexes()
+
+    env.accounts.set_status(
+        recipient_account.user_id,
+        AccountStatus.DISABLED,
+    )
+
+    assert service.process_due() == 1
+
+    result = service.status(
+        env.token,
+        receipt.request_id,
+    ).deliveries[0]
+
+    assert result.status == FAILED
+    assert result.last_error == "recipient_unavailable"
+
+    assert env.mailbox._repository.list_messages(
+        recipient_account.user_id,
+        "inbox",
+    ) == []
+
+
+def test_revoked_session_cannot_submit(environment):
+    env = environment
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        env.address,
+    )
+
+    assert env.sessions.revoke(env.token)
+
+    with pytest.raises(SessionRejectedError):
+        submit_message(
+            service,
+            env,
+            env.address,
+        )
+
+    with pytest.raises(SessionRejectedError):
+        service.status(
+            env.token,
+            receipt.request_id,
+        )
+
+
+def test_submission_status_account_isolation(environment):
+    env = environment
+
+    _, other_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+    )
+
+    with pytest.raises(MailboxRejectedError):
+        service.status(
+            other_token,
+            receipt.request_id,
+        )
+
+
+def test_concurrent_delivery_workers(environment):
+    env = environment
+
+    _, recipient_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    receipt = submit_message(
+        service,
+        env,
+        recipient,
+    )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(service.process_due)
+            for _ in range(3)
+        ]
+
+        counts = [
+            future.result(timeout=30)
+            for future in futures
+        ]
+
+    assert sum(counts) == 1
+
+    assert len(
+        env.mailbox.list_messages(
+            recipient_token
+        )
+    ) == 1
+
+    assert service.status(
+        env.token,
+        receipt.request_id,
+    ).deliveries[0].attempts == 1
+
+
+def test_composed_attachment_delivery(environment):
+    env = environment
+
+    _, recipient_token, recipient = create_account(
+        env,
+        "recipient",
+    )
+
+    service = open_submission(env)
+
+    binary = bytes(range(256)) * 100
+
+    submit_message(
+        service,
+        env,
+        recipient,
+        attachments=[
+            Attachment(
+                filename="qualification.bin",
+                content=binary,
+            )
+        ],
+    )
+
+    assert service.process_due() == 1
+
+    message = env.mailbox.list_messages(
+        recipient_token
+    )[0]
+
+    content = env.mailbox.retrieve(
+        recipient_token,
+        message.message_id,
+    )
+
+    parsed = BytesParser(
+        policy=policy.default
+    ).parsebytes(content.raw)
+
+    attachments = list(
+        parsed.iter_attachments()
+    )
+
+    assert len(attachments) == 1
+
+    assert (
+        attachments[0].get_filename()
+        == "qualification.bin"
+    )
+
+    assert (
+        attachments[0].get_payload(decode=True)
+        == binary
+    )
+
+
+def test_atomic_submission_on_quota_failure(environment):
+    env = environment
+
+    service = open_submission(
+        env,
+        quota_bytes=1,
+    )
+
+    identifier = request_id()
+
+    with pytest.raises(MailboxQuotaError):
+        submit_message(
+            service,
+            env,
+            env.address,
+            identifier,
+        )
+
+    with pytest.raises(MailboxRejectedError):
+        service.status(
+            env.token,
+            identifier,
+        )
+
+    assert env.mailbox.list_messages(
+        env.token,
+        "sent",
+    ) == []
+
+    assert service.process_due() == 0
