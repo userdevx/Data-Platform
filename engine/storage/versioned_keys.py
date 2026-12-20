@@ -25,6 +25,11 @@ from engine.storage.restricted_keys import (
     RestrictedKeyManager,
 )
 
+from engine.storage.record_encryption import RecordEncryption
+from engine.storage.restricted_integrity import (
+    IntegrityProtectedRestrictedBackend,
+)
+
 from engine.storage.versioned_encryption import (
     KEY_ID_PATTERN,
     VersionedRecordEncryption,
@@ -36,6 +41,10 @@ VERSIONED_KEY = "record_encryption_key_collection_v1"
 
 class VersionedKeyError(RestrictedKeyError):
     """Persistent encryption key collection unavailable."""
+
+
+class VersionedKeyConflictError(VersionedKeyError):
+    """The expected encryption key state has changed."""
 
 
 def _unique_object(pairs):
@@ -292,6 +301,106 @@ class VersionedRestrictedKeyManager:
             }
 
             self._persist(value)
+
+    def rotate(
+        self,
+        backend: IntegrityProtectedRestrictedBackend,
+        *,
+        expected_generation: int,
+        expected_active_key_id: str,
+    ) -> dict:
+        """Activate a new key without deleting historical keys.
+
+        Use the existing provisioning and storage locks.
+        Rotation must not modify stored credential records.
+        """
+
+        if not isinstance(
+            backend,
+            IntegrityProtectedRestrictedBackend,
+        ):
+            raise VersionedKeyError(
+                "Integrity-protected storage required"
+            )
+
+        if backend.account != self.account:
+            raise VersionedKeyError(
+                "Storage and encryption account mismatch"
+            )
+
+        if (
+            type(expected_generation) is not int
+            or expected_generation < 0
+        ):
+            raise VersionedKeyError(
+                "Invalid expected key generation"
+            )
+
+        self._validate_key_id(expected_active_key_id)
+
+        # Match the existing protected-storage provisioning
+        # lock order: account lock, then storage lock.
+        with self._legacy._provisioning_lock():
+            with backend._exclusive_lock():
+
+                # Verify or recover the trusted storage snapshot
+                # before changing encryption key state.
+                backend._load_records_unlocked()
+
+                previous = self._load()
+
+                if (
+                    previous["generation"] != expected_generation
+                    or previous["active_key_id"]
+                    != expected_active_key_id
+                ):
+                    raise VersionedKeyConflictError(
+                        "Encryption key state changed"
+                    )
+
+                if len(previous["keys"]) >= self.MAX_KEYS:
+                    raise VersionedKeyError(
+                        "Encryption key capacity reached"
+                    )
+
+                key_id = "key_" + uuid4().hex
+                material = RecordEncryption.generate_key().hex()
+
+                if (
+                    key_id in previous["keys"]
+                    or material in previous["keys"].values()
+                ):
+                    raise VersionedKeyError(
+                        "Encryption key generation conflict"
+                    )
+
+                updated = {
+                    **previous,
+                    "generation": previous["generation"] + 1,
+                    "active_key_id": key_id,
+                    "keys": {
+                        **previous["keys"],
+                        key_id: material,
+                    },
+                }
+
+                self._validate(updated)
+
+                try:
+                    self._persist(updated)
+                except VersionedKeyError:
+                    # A persistence failure may occur after the
+                    # keyring accepts the new collection.
+                    raise VersionedKeyError(
+                        "Rotation outcome uncertain; "
+                        "inspect current key status before retrying"
+                    ) from None
+
+                return {
+                    "generation": updated["generation"],
+                    "active_key_id": updated["active_key_id"],
+                    "key_count": len(updated["keys"]),
+                }
 
     def status(self) -> dict:
         """Return metadata without returning key material."""
