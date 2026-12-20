@@ -452,6 +452,9 @@ def native(verification, tmp_path):
             password_rules=env.rules,
         )
 
+        env.protected = protected
+        env.manager = manager
+
         yield env
 
     finally:
@@ -662,3 +665,311 @@ def test_matrix_bound_account_rejected(native):
 
     with pytest.raises(EnrollmentRejectedError):
         enroll(native, account, code)
+
+
+from engine.accounts.native_activation import (
+    ActivationRejectedError,
+    _activate_pending,
+)
+from engine.accounts.native_sessions import (
+    NativeSessionService,
+    SessionRejectedError,
+)
+
+
+def complete_account(native):
+    account, code = create_pending(native)
+
+    result = native.enrollment.complete(
+        email=account.email,
+        code=code,
+        password=PASSWORD,
+    )
+
+    assert result.user_id == account.user_id
+    assert result.revision == 1
+
+    return account
+
+
+def open_sessions(native, ttl=3600, backend=None):
+    return NativeSessionService(
+        profile_backend=native.backend,
+        credential_backend=(
+            native.protected
+            if backend is None
+            else backend
+        ),
+        password_rules=native.rules,
+        ttl_seconds=ttl,
+        clock=lambda: native.clock.now.timestamp(),
+    )
+
+
+def test_native_account_completion(native):
+    account = complete_account(native)
+
+    native.accounts.rebuild_indexes()
+
+    assert native.accounts.get_account(
+        account.user_id
+    ).status == AccountStatus.ACTIVE
+
+    principal = native.authentication.authenticate(
+        account.email,
+        PASSWORD,
+    )
+
+    assert principal.user_id == account.user_id
+
+
+def test_interrupted_enrollment_recovery(native):
+    account, code = create_pending(native)
+
+    enroll(native, account, code)
+
+    native.clock.now += timedelta(minutes=1)
+
+    fresh, _ = issue(native, account.user_id)
+
+    result = native.enrollment.complete(
+        email=account.email,
+        code=fresh,
+        password=PASSWORD,
+    )
+
+    assert result.revision == 1
+
+    assert native.authentication.authenticate(
+        account.email,
+        PASSWORD,
+    ).user_id == account.user_id
+
+
+def test_recovery_requires_original_password(native):
+    account, code = create_pending(native)
+
+    enroll(native, account, code)
+
+    native.clock.now += timedelta(minutes=1)
+
+    fresh, _ = issue(native, account.user_id)
+
+    with pytest.raises(EnrollmentRejectedError):
+        native.enrollment.complete(
+            email=account.email,
+            code=fresh,
+            password=REPLACEMENT,
+        )
+
+    native.accounts.rebuild_indexes()
+
+    assert native.accounts.get_account(
+        account.user_id
+    ).status == AccountStatus.PENDING
+
+
+def test_activation_rejects_stale_profile(native):
+    account, _ = create_pending(native)
+
+    native.accounts.set_status(
+        account.user_id,
+        AccountStatus.DISABLED,
+    )
+
+    with pytest.raises(ActivationRejectedError):
+        _activate_pending(
+            native.backend,
+            account,
+        )
+
+    native.accounts.rebuild_indexes()
+
+    assert native.accounts.get_account(
+        account.user_id
+    ).status == AccountStatus.DISABLED
+
+
+def test_native_session_lifecycle(native):
+    account = complete_account(native)
+
+    service = open_sessions(native)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    assert service.validate(
+        grant.token
+    ).user_id == account.user_id
+
+    assert grant.token not in repr(grant)
+
+    persisted = (
+        native.protected.directory / "records.json"
+    ).read_text()
+
+    assert grant.token not in persisted
+
+    assert service.revoke(grant.token)
+
+    assert not service.revoke(grant.token)
+
+    with pytest.raises(SessionRejectedError):
+        service.validate(grant.token)
+
+
+def test_session_expiration(native):
+    account = complete_account(native)
+
+    service = open_sessions(native, ttl=60)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    native.clock.now += timedelta(seconds=60)
+
+    with pytest.raises(SessionRejectedError):
+        service.validate(grant.token)
+
+
+def test_session_survives_reopen(native):
+    account = complete_account(native)
+
+    grant = open_sessions(native).issue(
+        account.email,
+        PASSWORD,
+    )
+
+    reopened = (
+        IntegrityProtectedRestrictedBackend(
+            native.protected.directory,
+            account=native.protected.account,
+        )
+    )
+
+    service = open_sessions(
+        native,
+        backend=reopened,
+    )
+
+    assert service.validate(
+        grant.token
+    ).user_id == account.user_id
+
+
+def test_password_change_invalidates_session(native):
+    account = complete_account(native)
+
+    service = open_sessions(native)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    native.authentication.change_password(
+        account.email,
+        PASSWORD,
+        REPLACEMENT,
+    )
+
+    with pytest.raises(SessionRejectedError):
+        service.validate(grant.token)
+
+    replacement = service.issue(
+        account.email,
+        REPLACEMENT,
+    )
+
+    assert service.validate(
+        replacement.token
+    ).user_id == account.user_id
+
+
+def test_account_changes_invalidate_session(native):
+    account = complete_account(native)
+
+    service = open_sessions(native)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    for status in (
+        AccountStatus.DISABLED,
+        AccountStatus.ACTIVE,
+    ):
+        native.accounts.rebuild_indexes()
+
+        native.accounts.set_status(
+            account.user_id,
+            status,
+        )
+
+        with pytest.raises(SessionRejectedError):
+            service.validate(grant.token)
+
+
+def test_credential_revocation_invalidates_session(native):
+    account = complete_account(native)
+
+    service = open_sessions(native)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    native.credentials.revoke(
+        account.user_id,
+        expected_revision=1,
+    )
+
+    with pytest.raises(SessionRejectedError):
+        service.validate(grant.token)
+
+
+def test_tampered_session_rejected(native):
+    account = complete_account(native)
+
+    service = open_sessions(native)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    replacement = (
+        "0"
+        if grant.token[-1] != "0"
+        else "1"
+    )
+
+    changed = grant.token[:-1] + replacement
+
+    for token in (
+        changed,
+        "",
+        None,
+        "invalid",
+    ):
+        with pytest.raises(SessionRejectedError):
+            service.validate(token)
+
+
+def test_pending_account_cannot_receive_session(native):
+    account, code = create_pending(native)
+
+    enroll(native, account, code)
+
+    service = open_sessions(native)
+
+    with pytest.raises(AuthenticationRejectedError):
+        service.issue(account.email, PASSWORD)
+
+
+def test_session_survives_key_rotation(native):
+    account = complete_account(native)
+
+    service = open_sessions(native)
+
+    grant = service.issue(account.email, PASSWORD)
+
+    before = native.manager.status()
+
+    native.manager.rotate(
+        native.protected,
+        expected_generation=before["generation"],
+        expected_active_key_id=before["active_key_id"],
+    )
+
+    assert service.validate(
+        grant.token
+    ).user_id == account.user_id

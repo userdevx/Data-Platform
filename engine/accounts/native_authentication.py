@@ -214,16 +214,32 @@ class NativeAuthenticationService:
         identifier: str,
         password: str,
     ) -> AuthenticatedAccount:
+        principal, _, _ = self.authenticate_with_revision(
+            identifier,
+            password,
+        )
+
+        return principal
+
+    def authenticate_with_revision(
+        self,
+        identifier: str,
+        password: str,
+    ) -> tuple[AuthenticatedAccount, int, str]:
         with self._lock:
-            account, _ = self._verify(
+            account, credential = self._verify(
                 identifier,
                 password,
             )
 
-            return AuthenticatedAccount(
-                user_id=account.user_id,
-                username=account.username,
-                role=account.role,
+            return (
+                AuthenticatedAccount(
+                    user_id=account.user_id,
+                    username=account.username,
+                    role=account.role,
+                ),
+                credential.revision,
+                account.updated_at,
             )
 
     def change_password(

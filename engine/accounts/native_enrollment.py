@@ -3,8 +3,8 @@
 Uses existing DataWorc accounts, verification codes and
 encrypted credential storage.
 
-Account activation remains a separate lifecycle operation.
-This service does not grant sessions or activate accounts.
+Enrollment can be completed with compare-and-set account
+activation after successful credential verification.
 """
 
 from __future__ import annotations
@@ -12,6 +12,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from threading import RLock
 
+from engine.accounts.native_activation import (
+    ActivationRejectedError,
+    _activate_pending,
+)
 from engine.accounts.credential_repository import (
     CredentialRepository,
     CredentialRepositoryError,
@@ -82,6 +86,8 @@ class NativeEnrollmentService:
         if not isinstance(password_rules, PasswordRules):
             raise TypeError("Password policy required")
 
+        self._profile_backend = profile_backend
+
         self._accounts = AccountService(
             repository=AccountRepository(
                 query_service=QueryService(
@@ -140,6 +146,35 @@ class NativeEnrollmentService:
         email: str,
         code: str,
         password: str,
+    ) -> EnrollmentResult:
+        return self._enroll(
+            email=email,
+            code=code,
+            password=password,
+            activate=False,
+        )
+
+    def complete(
+        self,
+        *,
+        email: str,
+        code: str,
+        password: str,
+    ) -> EnrollmentResult:
+        return self._enroll(
+            email=email,
+            code=code,
+            password=password,
+            activate=True,
+        )
+
+    def _enroll(
+        self,
+        *,
+        email: str,
+        code: str,
+        password: str,
+        activate: bool,
     ) -> EnrollmentResult:
         if (
             not isinstance(email, str)
@@ -205,7 +240,44 @@ class NativeEnrollmentService:
                     password,
                 )
             except CredentialRepositoryError:
-                self._reject()
+                if not activate:
+                    self._reject()
+
+                # Recovery after interrupted enrollment requires
+                # a fresh verification and the original password.
+                try:
+                    existing = self._credentials.get(
+                        account.user_id
+                    )
+                except CredentialRepositoryError:
+                    self._reject()
+
+                if (
+                    existing.revision != 1
+                    or not PasswordHasher().verify_password(
+                        password,
+                        existing.verifier,
+                    )
+                ):
+                    self._reject()
+
+                revision = existing.revision
+
+            if activate:
+                latest = self._credentials.get(
+                    account.user_id
+                )
+
+                if latest.revision != revision:
+                    self._reject()
+
+                try:
+                    _activate_pending(
+                        self._profile_backend,
+                        current,
+                    )
+                except ActivationRejectedError:
+                    self._reject()
 
             return EnrollmentResult(
                 user_id=account.user_id,
