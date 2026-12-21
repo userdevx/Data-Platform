@@ -1264,3 +1264,314 @@ def test_atomic_submission_on_quota_failure(environment):
     ) == []
 
     assert service.process_due() == 0
+
+
+import asyncio
+import smtplib
+import ssl
+import subprocess
+
+import pytest
+
+
+from engine.communication.email.native_smtp import (
+    NativeSMTPTransport,
+)
+
+
+@pytest.fixture
+def tls_contexts(tmp_path):
+    key = tmp_path / "smtp.key"
+    cert = tmp_path / "smtp.crt"
+
+    subprocess.run(
+        [
+            "openssl", "req",
+            "-x509", "-newkey", "rsa:2048",
+            "-nodes", "-days", "1",
+            "-subj", "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout", str(key),
+            "-out", str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    server = ssl.SSLContext(
+        ssl.PROTOCOL_TLS_SERVER
+    )
+
+    server.minimum_version = (
+        ssl.TLSVersion.TLSv1_2
+    )
+
+    server.load_cert_chain(cert, key)
+
+    client = ssl.create_default_context(
+        cafile=str(cert)
+    )
+
+    return server, client
+
+
+def make_transport(env, *, submission):
+    return NativeSMTPTransport(
+        profile_backend=env.profiles,
+        credential_backend=env.protected,
+        password_rules=env.rules,
+        domain="dataworc.com",
+        submission=submission,
+    )
+
+
+def run_smtp(transport, contexts, operation):
+    server_context, client_context = contexts
+
+    async def run():
+        server = await transport.start(
+            tls_context=server_context
+        )
+
+        address, port = (
+            server.sockets[0].getsockname()
+        )
+
+        assert address == "127.0.0.1"
+
+        async with server:
+            return await asyncio.to_thread(
+                operation,
+                port,
+                client_context,
+            )
+
+    return asyncio.run(run())
+
+
+def secure_client(port, context):
+    client = smtplib.SMTP(
+        "127.0.0.1",
+        port,
+        timeout=30,
+    )
+
+    client.ehlo()
+    client.starttls(context=context)
+    client.ehlo()
+
+    return client
+
+
+def test_smtp_requires_tls_and_authentication(
+    environment,
+    tls_contexts,
+):
+    transport = make_transport(
+        environment,
+        submission=True,
+    )
+
+    def operation(port, context):
+        with smtplib.SMTP(
+            "127.0.0.1", port, timeout=30
+        ) as client:
+            client.ehlo()
+
+            assert not client.has_extn("auth")
+
+            code, _ = client.mail(
+                environment.address
+            )
+
+            assert 400 <= code < 600
+
+        with secure_client(port, context) as client:
+            code, _ = client.mail(
+                environment.address
+            )
+
+            assert 400 <= code < 600
+
+            with pytest.raises(
+                smtplib.SMTPAuthenticationError
+            ):
+                client.login(
+                    environment.address,
+                    "incorrect-password",
+                )
+
+    run_smtp(
+        transport,
+        tls_contexts,
+        operation,
+    )
+
+
+def test_authenticated_native_submission(
+    environment,
+    tls_contexts,
+):
+    env = environment
+
+    _, recipient_token, recipient = create_account(
+        env,
+        "smtp-recipient",
+    )
+
+    transport = make_transport(
+        env,
+        submission=True,
+    )
+
+    raw = (
+        f"From: {env.address}\r\n"
+        f"To: {recipient}\r\n"
+        "Subject: Native SMTP submission\r\n"
+        "\r\n"
+        "DataWorc native SMTP delivery.\r\n"
+    ).encode("ascii")
+
+    def operation(port, context):
+        with secure_client(port, context) as client:
+            code, _ = client.login(
+                env.address,
+                PASSWORD,
+            )
+
+            assert code == 235
+
+            rejected, _ = client.mail(
+                "unauthorized@dataworc.com"
+            )
+
+            assert rejected >= 500
+
+            assert client.sendmail(
+                env.address,
+                [recipient],
+                raw,
+            ) == {}
+
+    run_smtp(
+        transport,
+        tls_contexts,
+        operation,
+    )
+
+    assert transport.delivery.process_due() >= 1
+
+    sent = env.mailbox.list_messages(
+        env.token,
+        "sent",
+    )
+
+    inbox = env.mailbox.list_messages(
+        recipient_token,
+        "inbox",
+    )
+
+    assert len(sent) == 1
+    assert len(inbox) == 1
+
+    retrieved = env.mailbox.retrieve(
+        recipient_token,
+        inbox[0].message_id,
+    )
+
+    assert retrieved.raw == raw
+
+
+def test_submission_rejects_forged_from(
+    environment,
+    tls_contexts,
+):
+    env = environment
+
+    transport = make_transport(
+        env,
+        submission=True,
+    )
+
+    def operation(port, context):
+        with secure_client(port, context) as client:
+            client.login(env.address, PASSWORD)
+
+            with pytest.raises(
+                smtplib.SMTPDataError
+            ):
+                client.sendmail(
+                    env.address,
+                    [env.address],
+                    RAW,
+                )
+
+    run_smtp(
+        transport,
+        tls_contexts,
+        operation,
+    )
+
+    assert not env.mailbox.list_messages(
+        env.token,
+        "sent",
+    )
+
+
+def test_inbound_smtp_and_relay_rejection(
+    environment,
+    tls_contexts,
+):
+    env = environment
+
+    _, second_token, second_address = create_account(
+        env,
+        "smtp-second",
+    )
+
+    transport = make_transport(
+        env,
+        submission=False,
+    )
+
+    def operation(port, context):
+        with secure_client(port, context) as client:
+            code, _ = client.mail(
+                "sender@example.test"
+            )
+
+            assert code == 250
+
+            for invalid in (
+                "external@example.test",
+                "unknown@dataworc.com",
+            ):
+                code, _ = client.rcpt(invalid)
+                assert code >= 500
+
+            assert client.rset()[0] == 250
+
+            assert client.sendmail(
+                "sender@example.test",
+                [env.address, second_address],
+                RAW,
+            ) == {}
+
+    run_smtp(
+        transport,
+        tls_contexts,
+        operation,
+    )
+
+    for token in (env.token, second_token):
+        inbox = env.mailbox.list_messages(token)
+
+        assert len(inbox) == 1
+
+        message = env.mailbox.retrieve(
+            token,
+            inbox[0].message_id,
+        )
+
+        assert message.raw == RAW
