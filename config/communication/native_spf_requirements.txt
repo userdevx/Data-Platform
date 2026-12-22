@@ -1,0 +1,3 @@
+# Native SPF protocol evaluation.
+# Requires the qualified native DNS dependency.
+pyspf==2.0.14 --hash=sha256:57a7ef01bda090173aafb6af0106251686ed73f03db4e911fcd34c57fc347186
