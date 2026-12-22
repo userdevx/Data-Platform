@@ -90,3 +90,7 @@ uritemplate==4.2.0
 urllib3==2.7.0
 w3lib==2.4.1
 zope.interface==8.5
+
+# Qualified native email authentication dependencies.
+dnspython==2.9.2
+pyspf==2.0.14

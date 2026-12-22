@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import ipaddress
 import re
 
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ CATEGORY = "communication"
 MAILBOX_TYPE = "native_email_mailbox"
 MESSAGE_TYPE = "native_email_message"
 CHUNK_TYPE = "native_email_chunk"
+SPF_EVIDENCE_TYPE = "native_email_spf_evidence"
 
 FOLDERS = frozenset({
     "inbox",
@@ -700,6 +702,190 @@ class NativeMailboxRepository:
             )
 
         return self._summary(metadata)
+
+    @staticmethod
+    def _validate_spf_evidence(value):
+        fields = {
+            "status",
+            "identity",
+            "domain",
+            "client_ip",
+            "envelope_from",
+            "helo",
+            "dns_queries",
+            "evaluated_at",
+        }
+
+        if type(value) is not dict or set(value) != fields:
+            raise MailboxRejectedError("Invalid SPF evidence")
+
+        if (
+            type(value["status"]) is not str
+            or value["status"] not in {
+                "pass", "fail", "softfail", "neutral",
+                "none", "temperror", "permerror",
+            }
+            or type(value["dns_queries"]) is not int
+            or not 0 <= value["dns_queries"] <= 128
+            or type(value["evaluated_at"]) is not int
+            or value["evaluated_at"] < 0
+        ):
+            raise MailboxRejectedError("Invalid SPF result")
+
+        for key, minimum, maximum in (
+            ("client_ip", 1, 45),
+            ("envelope_from", 0, 254),
+            ("helo", 1, 255),
+        ):
+            item = value[key]
+
+            if (
+                type(item) is not str
+                or not minimum <= len(item) <= maximum
+                or not item.isascii()
+                or (item and not item.isprintable())
+            ):
+                raise MailboxRejectedError(
+                    "Invalid SPF transaction identity"
+                )
+
+        try:
+            if "%" in value["client_ip"]:
+                raise ValueError
+
+            ipaddress.ip_address(value["client_ip"])
+
+        except ValueError:
+            raise MailboxRejectedError(
+                "Invalid SPF peer address"
+            ) from None
+
+        expected = (
+            "mailfrom"
+            if value["envelope_from"]
+            else "helo"
+        )
+
+        if value["identity"] != expected:
+            raise MailboxRejectedError("Invalid SPF identity")
+
+        domain = value["domain"]
+
+        if domain is not None:
+            identity_domain = (
+                value["envelope_from"].rpartition("@")[2]
+                if expected == "mailfrom"
+                else value["helo"]
+            )
+
+            if (
+                normalize_domain(domain) != domain
+                or normalize_domain(
+                    identity_domain.removesuffix(".")
+                ) != domain
+            ):
+                raise MailboxRejectedError(
+                    "Invalid SPF domain binding"
+                )
+
+        elif value["status"] == "pass":
+            raise MailboxRejectedError(
+                "SPF pass requires an authenticated domain"
+            )
+
+    def _store_inbound_in_transaction(
+        self,
+        records,
+        cipher,
+        *,
+        owner,
+        recipient,
+        raw,
+        delivery_id,
+        spf_evidence,
+    ):
+        """Store incoming mail and SPF evidence atomically."""
+
+        self._validate_spf_evidence(spf_evidence)
+
+        message = self._store_in_transaction(
+            records,
+            cipher,
+            owner=owner,
+            recipient=recipient,
+            raw=raw,
+            folder="inbox",
+            delivery_id=delivery_id,
+        )
+
+        existing = list(self._read_records(
+            records,
+            cipher,
+            SPF_EVIDENCE_TYPE,
+            message.message_id,
+        ))
+
+        if existing:
+            raise MailboxConflictError(
+                "Conflicting SPF evidence"
+            )
+
+        self._append(
+            records,
+            cipher,
+            message.message_id,
+            SPF_EVIDENCE_TYPE,
+            {
+                "owner": owner,
+                "spf": dict(spf_evidence),
+            },
+        )
+
+        return message
+
+    def get_spf_evidence(self, owner, message_id):
+        _require_owner(owner)
+        _require_message_id(message_id)
+
+        def transaction(records, cipher):
+            if message_id not in self._messages(
+                records, cipher, owner
+            ):
+                raise MailboxRejectedError(
+                    "Message unavailable"
+                )
+
+            results = list(self._read_records(
+                records,
+                cipher,
+                SPF_EVIDENCE_TYPE,
+                message_id,
+            ))
+
+            if not results:
+                # Legacy and local messages have no SMTP SPF evidence.
+                return None
+
+            if len(results) != 1:
+                raise MailboxRejectedError(
+                    "Conflicting SPF evidence"
+                )
+
+            _, value = results[0]
+
+            if (
+                set(value) != {"owner", "spf"}
+                or value["owner"] != owner
+            ):
+                raise MailboxRejectedError(
+                    "Invalid SPF evidence ownership"
+                )
+
+            self._validate_spf_evidence(value["spf"])
+
+            return dict(value["spf"])
+
+        return self._transact(transaction)
 
     def list_messages(
         self,

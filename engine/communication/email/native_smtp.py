@@ -45,6 +45,10 @@ from engine.communication.email.native_submission import (
     NativeMailSubmissionService,
 )
 
+from engine.communication.email.native_spf import (
+    NativeSPFEvaluator,
+)
+
 from engine.query import QueryService
 
 
@@ -66,12 +70,33 @@ class NativeSMTPTransport:
         password_rules,
         domain,
         submission,
+        spf_evaluator=None,
     ):
         if type(submission) is not bool:
             raise ValueError("Invalid SMTP service mode")
 
         self.domain = normalize_domain(domain)
         self.submission = submission
+
+        if spf_evaluator is not None and (
+            submission
+            or not isinstance(
+                spf_evaluator, NativeSPFEvaluator
+            )
+        ):
+            raise ValueError("Invalid SPF evaluator")
+
+        self._spf = (
+            None
+            if submission
+            else (
+                spf_evaluator
+                if spf_evaluator is not None
+                else NativeSPFEvaluator(
+                    receiver=f"mail.{self.domain}"
+                )
+            )
+        )
 
         self.accounts = AccountService(
             repository=AccountRepository(
@@ -358,7 +383,7 @@ class NativeSMTPTransport:
             now=int(time.time()),
         )
 
-    def _receive(self, envelope):
+    def _receive(self, session, envelope):
         raw = envelope.original_content
 
         recipients = [
@@ -366,18 +391,60 @@ class NativeSMTPTransport:
             for address in envelope.rcpt_tos
         ]
 
+        # Use transport-established identities, never message headers.
+        peer = session.peer
+
+        if (
+            self._spf is None
+            or not isinstance(peer, tuple)
+            or not peer
+            or type(peer[0]) is not str
+        ):
+            raise MailboxRejectedError(
+                "SMTP connection identity unavailable"
+            )
+
+        # aiosmtpd represents SMTP MAIL FROM:<> as "<>".
+        # Normalize only the exact null reverse-path marker.
+        # Keep the underlying SMTP envelope unchanged.
+        mail_from = (
+            ""
+            if envelope.mail_from == "<>"
+            else envelope.mail_from
+        )
+
+        result = self._spf.evaluate(
+            client_ip=peer[0],
+            mail_from=mail_from,
+            helo=session.host_name,
+        )
+
+        evidence = {
+            "status": result.status,
+            "identity": result.identity,
+            "domain": result.domain,
+            "client_ip": peer[0],
+            "envelope_from": mail_from,
+            "helo": session.host_name,
+            "dns_queries": result.dns_queries,
+            "evaluated_at": int(time.time()),
+        }
+
+        # DNS completes before the encrypted storage transaction.
+        # SPF results are evidence only at this integration stage.
+
         def transaction(records, cipher):
             results = []
 
             for address, owner in recipients:
                 results.append(
-                    self.mailbox._store_in_transaction(
+                    self.mailbox._store_inbound_in_transaction(
                         records,
                         cipher,
                         owner=owner,
                         recipient=address,
                         raw=raw,
-                        folder="inbox",
+                        spf_evidence=evidence,
                         delivery_id=(
                             "delivery_" + uuid4().hex
                         ),
@@ -416,6 +483,7 @@ class NativeSMTPTransport:
             else:
                 await asyncio.to_thread(
                     self._receive,
+                    session,
                     envelope,
                 )
 

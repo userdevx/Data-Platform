@@ -164,6 +164,16 @@ class NativeMailboxService:
             message_id,
         )
 
+    def get_spf_evidence(self, token, message_id):
+        """Return authentication evidence for an owned message."""
+
+        principal = self._sessions.validate(token)
+
+        return self._repository.get_spf_evidence(
+            principal.user_id,
+            message_id,
+        )
+
     def update(
         self,
         token,
