@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+
+from engine.communication.email.native_dkim_evidence import (
+    DKIM_EVIDENCE_TYPE,
+    DKIMEvidenceError,
+    validate_evidence,
+)
+
 import base64
 import binascii
 import hashlib
@@ -1112,5 +1119,163 @@ class NativeMailboxRepository:
             )
 
             return self._summary(updated)
+
+        return self._transact(transaction)
+
+
+    def _read_dkim_evidence(
+        self,
+        records,
+        cipher,
+        owner,
+        message_id,
+        metadata,
+    ):
+
+        matches = list(
+            self._read_records(
+                records,
+                cipher,
+                DKIM_EVIDENCE_TYPE,
+                message_id,
+            )
+        )
+
+        if not matches:
+            return None
+
+        if len(matches) != 1:
+
+            raise MailboxRejectedError(
+                "Conflicting DKIM evidence records"
+            )
+
+        _, value = matches[0]
+
+        if (
+            type(value) is not dict
+            or set(value) != {
+                "owner",
+                "message_id",
+                "digest",
+                "evidence",
+            }
+            or value["owner"] != owner
+            or value["message_id"] != message_id
+            or value["digest"] != metadata["digest"]
+        ):
+
+            raise MailboxRejectedError(
+                "Invalid DKIM evidence context"
+            )
+
+        try:
+
+            validate_evidence(value["evidence"])
+
+        except DKIMEvidenceError:
+
+            raise MailboxRejectedError(
+                "Invalid stored DKIM evidence"
+            ) from None
+
+        return value["evidence"]
+
+    def _store_dkim_evidence_in_transaction(
+        self,
+        records,
+        cipher,
+        *,
+        owner,
+        message_id,
+        digest,
+        evidence,
+    ):
+
+        _require_owner(owner)
+        _require_message_id(message_id)
+
+        metadata = self._messages(
+            records,
+            cipher,
+            owner,
+        ).get(message_id)
+
+        if (
+            metadata is None
+            or metadata["digest"] != digest
+        ):
+
+            raise MailboxRejectedError(
+                "DKIM evidence message mismatch"
+            )
+
+        try:
+
+            validate_evidence(evidence)
+
+        except DKIMEvidenceError:
+
+            raise MailboxRejectedError(
+                "Invalid DKIM evidence"
+            ) from None
+
+        existing = self._read_dkim_evidence(
+            records,
+            cipher,
+            owner,
+            message_id,
+            metadata,
+        )
+
+        if existing is not None:
+
+            if existing != evidence:
+
+                raise MailboxConflictError(
+                    "Conflicting DKIM evidence"
+                )
+
+            return
+
+        self._append(
+            records,
+            cipher,
+            message_id,
+            DKIM_EVIDENCE_TYPE,
+            {
+                "owner": owner,
+                "message_id": message_id,
+                "digest": digest,
+                "evidence": evidence,
+            },
+        )
+
+    def get_dkim_evidence(self, owner, message_id):
+
+        _require_owner(owner)
+        _require_message_id(message_id)
+
+        def transaction(records, cipher):
+
+            metadata = self._messages(
+                records,
+                cipher,
+                owner,
+            ).get(message_id)
+
+            if metadata is None:
+
+                raise MailboxRejectedError(
+                    "Message unavailable"
+                )
+
+            return self._read_dkim_evidence(
+                records,
+                cipher,
+                owner,
+                message_id,
+                metadata,
+            )
 
         return self._transact(transaction)

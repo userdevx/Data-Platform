@@ -194,3 +194,13 @@ class NativeMailboxService:
             read=read,
             starred=starred,
         )
+
+
+    def get_dkim_evidence(self, token, message_id):
+
+        principal = self._sessions.validate(token)
+
+        return self._repository.get_dkim_evidence(
+            principal.user_id,
+            message_id,
+        )

@@ -8,6 +8,15 @@ This listener is restricted to loopback evaluation.
 
 from __future__ import annotations
 
+
+from engine.communication.email.native_dkim import (
+    NativeDKIMVerifier,
+)
+
+from engine.communication.email.native_dkim_evidence import (
+    make_evidence,
+)
+
 import asyncio
 import hashlib
 import logging
@@ -70,6 +79,7 @@ class NativeSMTPTransport:
         password_rules,
         domain,
         submission,
+        dkim_verifier=None,
         spf_evaluator=None,
     ):
         if type(submission) is not bool:
@@ -77,6 +87,28 @@ class NativeSMTPTransport:
 
         self.domain = normalize_domain(domain)
         self.submission = submission
+
+
+        if (
+            dkim_verifier is not None
+            and not isinstance(
+                dkim_verifier,
+                NativeDKIMVerifier,
+            )
+        ):
+            raise TypeError(
+                "Native DKIM verifier required"
+            )
+
+        self._dkim = (
+            None
+            if self.submission
+            else (
+                dkim_verifier
+                if dkim_verifier is not None
+                else NativeDKIMVerifier()
+            )
+        )
 
         if spf_evaluator is not None and (
             submission
@@ -433,11 +465,26 @@ class NativeSMTPTransport:
         # DNS completes before the encrypted storage transaction.
         # SPF results are evidence only at this integration stage.
 
+        if self._dkim is None:
+
+            raise RuntimeError(
+                "Inbound DKIM verifier unavailable"
+            )
+
+        # Perform DNS and cryptographic work before
+        # acquiring the protected Data Engine lock.
+        dkim_evidence = make_evidence(
+            self._dkim.evaluate(raw),
+            evaluated_at=int(time.time()),
+        )
+
+        digest = hashlib.sha256(raw).hexdigest()
+
         def transaction(records, cipher):
             results = []
 
             for address, owner in recipients:
-                results.append(
+                message = (
                     self.mailbox._store_inbound_in_transaction(
                         records,
                         cipher,
@@ -450,6 +497,17 @@ class NativeSMTPTransport:
                         ),
                     )
                 )
+
+                self.mailbox._store_dkim_evidence_in_transaction(
+                    records,
+                    cipher,
+                    owner=owner,
+                    message_id=message.message_id,
+                    digest=digest,
+                    evidence=dkim_evidence,
+                )
+
+                results.append(message)
 
             return results
 
