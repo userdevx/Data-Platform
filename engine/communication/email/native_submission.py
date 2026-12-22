@@ -911,6 +911,9 @@ class NativeMailSubmissionService:
         quota_bytes=MAX_MAILBOX_BYTES,
         clock=time.time,
         external_delivery=None,
+        dkim_selector=None,
+        dkim_fingerprint=None,
+        dkim_resolver=None,
     ):
         self._domain = normalize_domain(domain)
         self._clock = clock
@@ -924,6 +927,31 @@ class NativeMailSubmissionService:
                 raise TypeError("Native external delivery required")
 
         self._external_delivery = external_delivery
+
+        self._outbound_dkim = None
+
+        if dkim_selector is None:
+            if (
+                dkim_fingerprint is not None
+                or dkim_resolver is not None
+            ):
+                raise ValueError("Incomplete DKIM policy")
+
+        else:
+            if external_delivery is None:
+                raise ValueError("External delivery required")
+
+            from engine.communication.email.native_outbound_dkim import (
+                NativeOutboundDKIM,
+            )
+
+            self._outbound_dkim = NativeOutboundDKIM(
+                account=credential_backend.account,
+                domain=self._domain,
+                selector=dkim_selector,
+                fingerprint=dkim_fingerprint,
+                resolver=dkim_resolver,
+            )
 
         self._accounts = AccountRepository(
             query_service=QueryService(
@@ -1219,12 +1247,47 @@ class NativeMailSubmissionService:
                 )
 
             else:
-                result = self._external_delivery.deliver(
-                    sender=claim.sender,
-                    recipient=claim.recipient,
-                    raw=claim.raw,
-                    attempt=claim.attempt,
+                from engine.communication.email.native_outbound_dkim import (
+                    DKIMPreparationError,
+                    prepare_external_message,
                 )
+
+                from engine.communication.email.native_outbound_transport import (
+                    TEMPORARY_FAILURE,
+                )
+
+                try:
+                    prepared_raw = prepare_external_message(
+                        self._queue,
+                        claim,
+                        self._outbound_dkim,
+                        self._clock,
+                    )
+
+                except DKIMPreparationError:
+                    result = SMTPDeliveryResult(
+                        TEMPORARY_FAILURE,
+                        "dkim",
+                        None,
+                        "dkim_preparation_failed",
+                    )
+
+                else:
+                    if int(self._clock()) >= claim.expires_at:
+                        result = SMTPDeliveryResult(
+                            SMTP_UNCERTAIN,
+                            "claim",
+                            None,
+                            "claim_expired",
+                        )
+
+                    else:
+                        result = self._external_delivery.deliver(
+                            sender=claim.sender,
+                            recipient=claim.recipient,
+                            raw=prepared_raw,
+                            attempt=claim.attempt,
+                        )
 
             self._queue.complete_external(
                 claim, result, now=int(self._clock())
