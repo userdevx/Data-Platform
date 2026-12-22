@@ -3,7 +3,7 @@
 Submission, sent-message persistence and queue creation are atomic.
 Local inbox delivery and queue completion are also atomic.
 
-No external SMTP transport is enabled.
+External delivery requires explicit service authorization.
 """
 
 from __future__ import annotations
@@ -59,7 +59,21 @@ RETRY = "retry"
 DELIVERED = "delivered"
 FAILED = "failed"
 
-TERMINAL = frozenset({DELIVERED, FAILED})
+CLAIMED = "claimed"
+UNCERTAIN = "uncertain"
+
+EXTERNAL_MAX_ATTEMPTS = 17
+EXTERNAL_RETRY_BASE_SECONDS = 1800
+EXTERNAL_RETRY_MAX_SECONDS = 28800
+EXTERNAL_CLAIM_SECONDS = 7200
+
+EXTERNAL_ERRORS = {
+    "external_temporary_failure",
+    "external_permanent_failure",
+    "delivery_uncertain",
+}
+
+TERMINAL = frozenset({DELIVERED, FAILED, UNCERTAIN})
 
 QUEUE_FIELDS = {
     "request_id",
@@ -83,7 +97,7 @@ ERROR_REASONS = {
     "mailbox_quota",
     "sender_unavailable",
     "recipient_unavailable",
-}
+} | EXTERNAL_ERRORS
 
 
 @dataclass(frozen=True)
@@ -106,6 +120,21 @@ class SubmissionReceipt:
     request_id: str
     sent_message_id: str
     deliveries: tuple[DeliveryStatus, ...]
+
+
+@dataclass(frozen=True)
+class ExternalDeliveryClaim:
+    owner: str
+    request_id: str
+    sender: str
+    recipient: str
+    attempt: int
+    expires_at: int
+    raw: bytes | None = field(repr=False)
+
+
+def _is_external(sender, recipient):
+    return sender.partition("@")[2] != recipient.partition("@")[2]
 
 
 def _require_request_id(value):
@@ -140,13 +169,17 @@ def _retry_delay(attempt):
 class NativeDeliveryQueue:
     """Encrypted delivery records in the existing Data Engine."""
 
-    def __init__(self, mailbox_repository):
+    def __init__(self, mailbox_repository, *, allow_external=False):
         if not isinstance(
             mailbox_repository,
             NativeMailboxRepository,
         ):
             raise TypeError("Native mailbox repository required")
 
+        if type(allow_external) is not bool:
+            raise ValueError("Invalid external delivery policy")
+
+        self._allow_external = allow_external
         self._mailbox = mailbox_repository
 
     @staticmethod
@@ -204,6 +237,11 @@ class NativeDeliveryQueue:
 
             recipients.add(address)
 
+            external = _is_external(value["sender"], address)
+            max_attempts = (
+                EXTERNAL_MAX_ATTEMPTS if external else MAX_ATTEMPTS
+            )
+
             status = delivery["status"]
             attempts = delivery["attempts"]
             due = delivery["next_attempt_at"]
@@ -211,17 +249,19 @@ class NativeDeliveryQueue:
 
             if (
                 type(attempts) is not int
-                or not 0 <= attempts <= MAX_ATTEMPTS
+                or not 0 <= attempts <= max_attempts
                 or status not in {
                     PENDING,
                     RETRY,
                     DELIVERED,
                     FAILED,
+                    CLAIMED,
+                    UNCERTAIN,
                 }
             ):
                 self._reject()
 
-            if status in {PENDING, RETRY}:
+            if status in {PENDING, RETRY, CLAIMED}:
                 if (
                     type(due) is not int
                     or due < value["created_at"]
@@ -238,8 +278,11 @@ class NativeDeliveryQueue:
                 self._reject()
 
             if status == RETRY and (
-                not 1 <= attempts < MAX_ATTEMPTS
-                or error != "mailbox_quota"
+                not 1 <= attempts < max_attempts
+                or error != (
+                    "external_temporary_failure"
+                    if external else "mailbox_quota"
+                )
             ):
                 self._reject()
 
@@ -252,6 +295,27 @@ class NativeDeliveryQueue:
             if status == FAILED and (
                 attempts < 1
                 or error not in ERROR_REASONS
+            ):
+                self._reject()
+
+            if not external and (
+                status in {CLAIMED, UNCERTAIN}
+                or error in EXTERNAL_ERRORS
+            ):
+                self._reject()
+
+            if external and error in {
+                "mailbox_quota", "recipient_unavailable"
+            }:
+                self._reject()
+
+            if status == CLAIMED and (
+                attempts < 1 or error is not None
+            ):
+                self._reject()
+
+            if status == UNCERTAIN and (
+                attempts < 1 or error != "delivery_uncertain"
             ):
                 self._reject()
 
@@ -286,18 +350,36 @@ class NativeDeliveryQueue:
             if (
                 old["recipient"] != new["recipient"]
                 or old["status"] in TERMINAL
-                or new["status"] == PENDING
-                or new["attempts"]
-                != old["attempts"] + 1
             ):
                 self._reject()
 
-            if (
-                new["status"] == RETRY
-                and new["next_attempt_at"]
-                <= old["next_attempt_at"]
-            ):
-                self._reject()
+            external = _is_external(
+                current["sender"], old["recipient"]
+            )
+
+            if old["status"] == CLAIMED:
+                if (
+                    new["status"] not in {DELIVERED, FAILED, RETRY, UNCERTAIN}
+                    or new["attempts"] != old["attempts"]
+                ):
+                    self._reject()
+
+            else:
+                allowed = (
+                    {CLAIMED} if external else {DELIVERED, FAILED, RETRY}
+                )
+
+                if (
+                    new["status"] not in allowed
+                    or new["attempts"] != old["attempts"] + 1
+                ):
+                    self._reject()
+
+                if (
+                    new["status"] == RETRY
+                    and new["next_attempt_at"] <= old["next_attempt_at"]
+                ):
+                    self._reject()
 
         if changes != 1:
             self._reject()
@@ -393,7 +475,14 @@ class NativeDeliveryQueue:
                 )
 
             if any(
-                recipient not in mailboxes.values()
+                (
+                    _is_external(sender, recipient)
+                    and not self._allow_external
+                )
+                or (
+                    not _is_external(sender, recipient)
+                    and recipient not in mailboxes.values()
+                )
                 for recipient in recipients
             ):
                 raise MailboxRejectedError(
@@ -484,6 +573,9 @@ class NativeDeliveryQueue:
                             PENDING,
                             RETRY,
                         }
+                        and not _is_external(
+                            value["sender"], delivery["recipient"]
+                        )
                         and delivery["next_attempt_at"]
                         <= now
                     ):
@@ -613,6 +705,201 @@ class NativeDeliveryQueue:
         return self._mailbox._transact(transaction)
 
 
+    def _advance_external(
+        self, records, cipher, owner, current, updated
+    ):
+        updated["revision"] += 1
+        self._validate(owner, updated)
+        self._validate_transition(current, updated)
+        self._mailbox._append(
+            records, cipher, owner, QUEUE_TYPE, updated
+        )
+
+    def claim_external(self, *, active_users, now):
+
+        if not self._allow_external:
+            raise MailboxRejectedError("External delivery not enabled")
+
+        def transaction(records, cipher):
+            submissions = self._collect(records, cipher)
+            due = []
+
+            for identity, item in submissions.items():
+                for index, delivery in enumerate(item["deliveries"]):
+                    if (
+                        _is_external(item["sender"], delivery["recipient"])
+                        and delivery["status"] in {PENDING, RETRY}
+                        and delivery["next_attempt_at"] <= now
+                    ):
+                        due.append((
+                            delivery["next_attempt_at"], identity, index
+                        ))
+
+            if not due:
+                return None
+
+            _, identity, index = min(due)
+            owner, request_id = identity
+            current = submissions[identity]
+            updated = deepcopy(current)
+
+            delivery = updated["deliveries"][index]
+            delivery["attempts"] += 1
+            delivery["status"] = CLAIMED
+            delivery["next_attempt_at"] = now + EXTERNAL_CLAIM_SECONDS
+            delivery["last_error"] = None
+
+            mailboxes = self._mailbox._mailboxes(records, cipher)
+            raw = None
+
+            if (
+                owner in active_users
+                and mailboxes.get(owner) == current["sender"]
+            ):
+                raw = self._mailbox._retrieve_in_transaction(
+                    records, cipher, owner, current["sent_message_id"]
+                ).raw
+
+            self._advance_external(
+                records, cipher, owner, current, updated
+            )
+
+            return ExternalDeliveryClaim(
+                owner=owner,
+                request_id=request_id,
+                sender=current["sender"],
+                recipient=delivery["recipient"],
+                attempt=delivery["attempts"],
+                expires_at=delivery["next_attempt_at"],
+                raw=raw,
+            )
+
+        return self._mailbox._transact(transaction)
+
+    def recover_expired_external(self, *, now):
+
+        if not self._allow_external:
+            return False
+
+        def transaction(records, cipher):
+
+            for identity, current in self._collect(records, cipher).items():
+                owner, _ = identity
+
+                for index, delivery in enumerate(current["deliveries"]):
+                    if (
+                        delivery["status"] == CLAIMED
+                        and delivery["next_attempt_at"] <= now
+                    ):
+                        updated = deepcopy(current)
+                        target = updated["deliveries"][index]
+                        target["status"] = UNCERTAIN
+                        target["next_attempt_at"] = None
+                        target["last_error"] = "delivery_uncertain"
+
+                        self._advance_external(
+                            records, cipher, owner, current, updated
+                        )
+
+                        return True
+
+            return False
+
+        return self._mailbox._transact(transaction)
+
+    def complete_external(self, claim, result, *, now):
+
+        from engine.communication.email.native_outbound_transport import (
+            SMTPDeliveryResult,
+            ACCEPTED,
+            TEMPORARY_FAILURE,
+            PERMANENT_FAILURE,
+            UNCERTAIN as SMTP_UNCERTAIN,
+        )
+
+        if (
+            not self._allow_external
+            or not isinstance(claim, ExternalDeliveryClaim)
+            or not isinstance(result, SMTPDeliveryResult)
+            or result.status not in {
+                ACCEPTED, TEMPORARY_FAILURE, PERMANENT_FAILURE,
+                SMTP_UNCERTAIN,
+            }
+        ):
+            raise MailboxRejectedError("Invalid external settlement")
+
+        if result.status == ACCEPTED and (
+            result.stage != "data" or result.code != 250
+        ):
+            raise MailboxRejectedError("Unconfirmed acceptance")
+
+        def transaction(records, cipher):
+            identity = (claim.owner, claim.request_id)
+
+            current = self._collect(
+                records, cipher, claim.owner
+            ).get(identity)
+
+            if current is None:
+                return False
+
+            updated = deepcopy(current)
+
+            for target in updated["deliveries"]:
+
+                if target["recipient"] != claim.recipient:
+                    continue
+
+                if (
+                    current["sender"] != claim.sender
+                    or target["status"] != CLAIMED
+                    or target["attempts"] != claim.attempt
+                    or target["next_attempt_at"] != claim.expires_at
+                ):
+                    return False
+
+                target["next_attempt_at"] = None
+
+                if result.status == ACCEPTED:
+                    target["status"] = DELIVERED
+                    target["last_error"] = None
+
+                elif result.status == SMTP_UNCERTAIN:
+                    target["status"] = UNCERTAIN
+                    target["last_error"] = "delivery_uncertain"
+
+                elif result.status == TEMPORARY_FAILURE:
+                    target["last_error"] = "external_temporary_failure"
+
+                    if claim.attempt < EXTERNAL_MAX_ATTEMPTS:
+                        target["status"] = RETRY
+                        target["next_attempt_at"] = now + min(
+                            EXTERNAL_RETRY_MAX_SECONDS,
+                            EXTERNAL_RETRY_BASE_SECONDS
+                            * 2 ** (claim.attempt - 1),
+                        )
+                    else:
+                        target["status"] = FAILED
+
+                else:
+                    target["status"] = FAILED
+                    target["last_error"] = (
+                        "sender_unavailable"
+                        if result.reason == "sender_unavailable"
+                        else "external_permanent_failure"
+                    )
+
+                self._advance_external(
+                    records, cipher, claim.owner, current, updated
+                )
+
+                return True
+
+            return False
+
+        return self._mailbox._transact(transaction)
+
+
 class NativeMailSubmissionService:
     def __init__(
         self,
@@ -623,9 +910,20 @@ class NativeMailSubmissionService:
         domain,
         quota_bytes=MAX_MAILBOX_BYTES,
         clock=time.time,
+        external_delivery=None,
     ):
         self._domain = normalize_domain(domain)
         self._clock = clock
+
+        if external_delivery is not None:
+            from engine.communication.email.native_external_delivery import (
+                NativeExternalDelivery,
+            )
+
+            if not isinstance(external_delivery, NativeExternalDelivery):
+                raise TypeError("Native external delivery required")
+
+        self._external_delivery = external_delivery
 
         self._accounts = AccountRepository(
             query_service=QueryService(
@@ -645,7 +943,8 @@ class NativeMailSubmissionService:
         )
 
         self._queue = NativeDeliveryQueue(
-            self._mailbox
+            self._mailbox,
+            allow_external=external_delivery is not None,
         )
 
     def _recipients(self, values):
@@ -664,10 +963,12 @@ class NativeMailSubmissionService:
 
         if (
             len(set(addresses)) != len(addresses)
-            or any(
-                address.partition("@")[2]
-                != self._domain
-                for address in addresses
+            or (
+                self._external_delivery is None
+                and any(
+                    address.partition("@")[2] != self._domain
+                    for address in addresses
+                )
             )
         ):
             raise MailboxRejectedError(
@@ -873,11 +1174,61 @@ class NativeMailSubmissionService:
                 if account.status == AccountStatus.ACTIVE
             )
 
-            if not self._queue.process_one(
-                active_users=active_users,
-                now=int(self._clock()),
-            ):
+            now = int(self._clock())
+
+            if self._queue.process_one(active_users=active_users, now=now):
+                processed += 1
+                continue
+
+            if self._external_delivery is None:
                 break
+
+            if self._queue.recover_expired_external(now=now):
+                processed += 1
+                continue
+
+            claim = self._queue.claim_external(
+                active_users=active_users,
+                now=now,
+            )
+
+            if claim is None:
+                break
+
+            from engine.communication.email.native_outbound_transport import (
+                SMTPDeliveryResult,
+                PERMANENT_FAILURE,
+                UNCERTAIN as SMTP_UNCERTAIN,
+            )
+
+            still_active = any(
+                account.user_id == claim.owner
+                and account.status == AccountStatus.ACTIVE
+                for account in self._accounts.list_accounts()
+            )
+
+            if claim.raw is None or not still_active:
+                result = SMTPDeliveryResult(
+                    PERMANENT_FAILURE, "authorization", None,
+                    "sender_unavailable",
+                )
+
+            elif int(self._clock()) >= claim.expires_at:
+                result = SMTPDeliveryResult(
+                    SMTP_UNCERTAIN, "claim", None, "claim_expired"
+                )
+
+            else:
+                result = self._external_delivery.deliver(
+                    sender=claim.sender,
+                    recipient=claim.recipient,
+                    raw=claim.raw,
+                    attempt=claim.attempt,
+                )
+
+            self._queue.complete_external(
+                claim, result, now=int(self._clock())
+            )
 
             processed += 1
 

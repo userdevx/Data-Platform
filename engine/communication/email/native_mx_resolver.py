@@ -65,7 +65,14 @@ def _public_address(value):
 
 class NativeMXResolver:
 
-    def __init__(self, *, resolver=None, lifetime=15):
+    def __init__(
+        self,
+        *,
+        resolver=None,
+        lifetime=15,
+        loopback_only=False,
+        smtp_port=25,
+    ):
 
         if (
             type(lifetime) not in (int, float)
@@ -79,6 +86,18 @@ class NativeMXResolver:
             else dns.resolver.Resolver()
         )
 
+        if type(loopback_only) is not bool:
+            raise ValueError("Invalid resolver mode")
+
+        if (
+            type(smtp_port) is not int
+            or not 1 <= smtp_port <= 65535
+            or (not loopback_only and smtp_port != 25)
+        ):
+            raise ValueError("Invalid resolved SMTP port")
+
+        self._loopback_only = loopback_only
+        self._smtp_port = smtp_port
         self._lifetime = lifetime
 
     def _query(self, name, record_type, deadline):
@@ -202,9 +221,20 @@ class NativeMXResolver:
 
                 for item in result:
 
-                    address = _public_address(
-                        item.address
-                    )
+                    if self._loopback_only:
+                        candidate = ipaddress.ip_address(
+                            item.address
+                        )
+
+                        address = (
+                            str(candidate)
+                            if candidate.is_loopback
+                            else None
+                        )
+                    else:
+                        address = _public_address(
+                            item.address
+                        )
 
                     if address is None:
                         continue
@@ -222,7 +252,7 @@ class NativeMXResolver:
                             destination=SMTPDestination(
                                 hostname=hostname,
                                 address=address,
-                                port=25,
+                                port=self._smtp_port,
                             ),
                         )
                     )
