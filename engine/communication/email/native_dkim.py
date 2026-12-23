@@ -23,7 +23,7 @@ import dns.exception
 import dns.resolver
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 
 
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
@@ -158,12 +158,17 @@ def _parse_message(raw: bytes):
     return parsed
 
 
-def _public_key(record: bytes):
+def _public_key(record: bytes, algorithm="rsa-sha256"):
 
     tags = dkim.parse_tag_value(record)
 
-    if tags.get(b"k", b"rsa") != b"rsa":
-        raise NativeDKIMError("Invalid RSA key type")
+    expected = {
+        "rsa-sha256": b"rsa",
+        "ed25519-sha256": b"ed25519",
+    }.get(algorithm)
+
+    if expected is None or tags.get(b"k", b"rsa") != expected:
+        raise NativeDKIMError("DKIM key algorithm mismatch")
 
     encoded = tags.get(b"p")
 
@@ -175,12 +180,20 @@ def _public_key(record: bytes):
     if not encoded:
         raise NativeDKIMError("Revoked public key")
 
-    public = serialization.load_der_public_key(
-        base64.b64decode(
-            encoded,
-            validate=True,
-        )
+    material = base64.b64decode(
+        encoded,
+        validate=True,
     )
+
+    if expected == b"ed25519":
+        if len(material) != 32:
+            raise NativeDKIMError("Invalid Ed25519 public key length")
+
+        return ed25519.Ed25519PublicKey.from_public_bytes(
+            material
+        )
+
+    public = serialization.load_der_public_key(material)
 
     if not isinstance(public, rsa.RSAPublicKey):
         raise NativeDKIMError("Invalid RSA public key")
@@ -333,7 +346,7 @@ class NativeDKIMVerifier:
                 "deprecated_algorithm",
             )
 
-        if algorithm != "rsa-sha256":
+        if algorithm not in {"rsa-sha256", "ed25519-sha256"}:
 
             return result(
                 "neutral",
@@ -449,7 +462,7 @@ class NativeDKIMVerifier:
 
                 try:
 
-                    _public_key(key_record)
+                    _public_key(key_record, algorithm)
 
                 except Exception:
 
@@ -539,14 +552,25 @@ class NativeDKIMVerifier:
 
 
 class NativeDKIMSigner:
-    """RSA signing primitive for trusted internal callers."""
+    """RSA and Ed25519 signing for trusted internal callers."""
 
     @staticmethod
     def public_dns_record(
-        key: rsa.RSAPrivateKey,
+        key: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey,
     ) -> str:
 
         NativeDKIMSigner._validate_key(key)
+
+        if isinstance(key, ed25519.Ed25519PrivateKey):
+            public = key.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+
+            return (
+                "v=DKIM1; k=ed25519; p="
+                + base64.b64encode(public).decode("ascii")
+            )
 
         public = key.public_key().public_bytes(
             serialization.Encoding.DER,
@@ -560,6 +584,9 @@ class NativeDKIMSigner:
 
     @staticmethod
     def _validate_key(key):
+
+        if isinstance(key, ed25519.Ed25519PrivateKey):
+            return
 
         if not isinstance(
             key,
@@ -590,7 +617,7 @@ class NativeDKIMSigner:
         *,
         domain: str,
         selector: str,
-        key: rsa.RSAPrivateKey,
+        key: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey,
     ) -> bytes:
 
         domain = _dns_name(
@@ -690,11 +717,25 @@ class NativeDKIMSigner:
             b"reply-to",
         ])
 
-        private = key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.TraditionalOpenSSL,
-            serialization.NoEncryption(),
-        )
+        if isinstance(key, ed25519.Ed25519PrivateKey):
+            algorithm = b"ed25519-sha256"
+
+            private = base64.b64encode(
+                key.private_bytes(
+                    serialization.Encoding.Raw,
+                    serialization.PrivateFormat.Raw,
+                    serialization.NoEncryption(),
+                )
+            )
+
+        else:
+            algorithm = b"rsa-sha256"
+
+            private = key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
 
         try:
 
@@ -703,7 +744,7 @@ class NativeDKIMSigner:
                 selector=selector.encode("ascii"),
                 domain=domain.encode("ascii"),
                 privkey=private,
-                signature_algorithm=b"rsa-sha256",
+                signature_algorithm=algorithm,
                 canonicalize=(
                     b"relaxed",
                     b"relaxed",

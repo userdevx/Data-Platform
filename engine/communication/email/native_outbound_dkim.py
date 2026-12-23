@@ -114,7 +114,7 @@ class NativeOutboundDKIM:
             resolver
         )
 
-    def verify(self, raw, *, domain, selector):
+    def verify(self, raw, *, domain, selector, algorithm=None):
         if domain != self.domain:
             raise DKIMPreparationError(
                 "Unexpected signing domain"
@@ -138,7 +138,14 @@ class NativeOutboundDKIM:
             result.status != "pass"
             or result.domain != domain
             or result.selector != selector
-            or result.algorithm != "rsa-sha256"
+            or result.algorithm not in {
+                "rsa-sha256",
+                "ed25519-sha256",
+            }
+            or (
+                algorithm is not None
+                and result.algorithm != algorithm
+            )
         ):
             raise DKIMPreparationError(
                 "Published DKIM verification failed"
@@ -198,6 +205,7 @@ class NativeOutboundDKIM:
             signed,
             domain=self.domain,
             selector=self.selector,
+            algorithm=info.algorithm,
         )
 
         return {

@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 
 from engine.communication.credential_store import (
     CredentialNotFoundError,
@@ -41,6 +41,11 @@ from engine.communication.email.native_dkim import (
 KEY_PREFIX = "dkim_rsa_v1_"
 MAX_SECRET_BYTES = 8192
 ALGORITHM = "rsa-sha256"
+ED25519_ALGORITHM = "ed25519-sha256"
+
+# Retain existing credential identities so that RSA keys
+# remain accessible and selectors cannot be reused.
+
 
 
 class NativeDKIMKeyError(RuntimeError):
@@ -183,8 +188,16 @@ class NativeDKIMKeyManager:
         return DKIMPublicKey(
             domain=domain,
             selector=selector,
-            algorithm=ALGORITHM,
-            key_bits=key.key_size,
+            algorithm=(
+                ED25519_ALGORITHM
+                if isinstance(key, ed25519.Ed25519PrivateKey)
+                else ALGORITHM
+            ),
+            key_bits=(
+                256
+                if isinstance(key, ed25519.Ed25519PrivateKey)
+                else key.key_size
+            ),
             fingerprint=self._fingerprint(key),
             created_at=created_at,
             dns_name=dns_name,
@@ -268,7 +281,10 @@ class NativeDKIMKeyManager:
                 or value["account"] != self._account
                 or value["domain"] != domain
                 or value["selector"] != selector
-                or value["algorithm"] != ALGORITHM
+                or value["algorithm"] not in (
+                    ALGORITHM,
+                    ED25519_ALGORITHM,
+                )
                 or type(value["created_at"]) is not int
                 or value["created_at"] <= 0
                 or type(value["fingerprint"]) is not str
@@ -300,6 +316,15 @@ class NativeDKIMKeyManager:
 
             self._signer._validate_key(key)
 
+            actual_algorithm = (
+                ED25519_ALGORITHM
+                if isinstance(key, ed25519.Ed25519PrivateKey)
+                else ALGORITHM
+            )
+
+            if value["algorithm"] != actual_algorithm:
+                raise ValueError("Stored key algorithm mismatch")
+
             if not secrets.compare_digest(
                 self._fingerprint(key),
                 value["fingerprint"],
@@ -330,6 +355,7 @@ class NativeDKIMKeyManager:
         selector: str,
         *,
         key_bits: int = 2048,
+        algorithm: str = ALGORITHM,
     ) -> DKIMPublicKey:
 
         domain, selector, _ = self._identity(
@@ -337,13 +363,19 @@ class NativeDKIMKeyManager:
             selector,
         )
 
-        if (
-            type(key_bits) is not int
-            or key_bits not in (2048, 3072, 4096)
-        ):
+        sizes = {
+            ALGORITHM: (2048, 3072, 4096),
+            ED25519_ALGORITHM: (256,),
+        }
 
+        if (
+            type(algorithm) is not str
+            or algorithm not in sizes
+            or type(key_bits) is not int
+            or key_bits not in sizes[algorithm]
+        ):
             raise NativeDKIMKeyError(
-                "Unsupported RSA key size"
+                "Unsupported DKIM algorithm or key size"
             )
 
         store, name = self._store(
@@ -376,10 +408,14 @@ class NativeDKIMKeyManager:
                     "Signing selector already exists"
                 )
 
-            key = rsa.generate_private_key(
-                public_exponent=65537,
-                key_size=key_bits,
-            )
+            if algorithm == ED25519_ALGORITHM:
+                key = ed25519.Ed25519PrivateKey.generate()
+
+            else:
+                key = rsa.generate_private_key(
+                    public_exponent=65537,
+                    key_size=key_bits,
+                )
 
             self._signer._validate_key(key)
 
@@ -403,7 +439,7 @@ class NativeDKIMKeyManager:
                 "account": self._account,
                 "domain": domain,
                 "selector": selector,
-                "algorithm": ALGORITHM,
+                "algorithm": info.algorithm,
                 "created_at": created_at,
                 "fingerprint": info.fingerprint,
                 "private_key": base64.b64encode(

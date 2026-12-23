@@ -222,7 +222,10 @@ def validate_evidence(value):
                 reason != "signature_verified"
                 or signature["domain"] is None
                 or signature["selector"] is None
-                or signature["algorithm"] != "rsa-sha256"
+                or signature["algorithm"] not in (
+                    "rsa-sha256",
+                    "ed25519-sha256",
+                )
             ):
                 raise DKIMEvidenceError(
                     "Invalid successful signature evidence"
