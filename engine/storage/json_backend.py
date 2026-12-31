@@ -331,6 +331,67 @@ class LocalJsonStorageBackend(
             records or []
         )
 
+    def append_record_atomic(self, build_record):
+        """Build and append one record under a single storage lock."""
+        from copy import deepcopy
+        from engine.exceptions import DuplicateRecordError
+        from engine.validation import validate_record
+
+        with self._exclusive_lock():
+            records = self._load_records_unlocked()
+
+            if not isinstance(records, list):
+                raise RuntimeError("Invalid storage snapshot")
+
+            # The builder cannot modify the persisted snapshot directly.
+            record = build_record(deepcopy(records))
+
+            if not isinstance(record, dict):
+                raise TypeError("Atomic builder must return a record")
+
+            validate_record(record)
+
+            record_id = record.get("id")
+
+            if any(
+                existing.get("id") == record_id
+                for existing in records
+                if isinstance(existing, dict)
+            ):
+                raise DuplicateRecordError(
+                    f"Duplicate record id: {record_id}"
+                )
+
+            records.append(record)
+            self._save_records_unlocked(records)
+
+            return deepcopy(record)
+
+    def delete_records_atomic(self, should_delete):
+        """Delete every matching record in one locked write.
+
+        Returns the number deleted. The backup file is refreshed too, so no
+        copy of a deleted record remains in this storage.
+        """
+        with self._exclusive_lock():
+            records = self._load_records_unlocked()
+
+            if not isinstance(records, list):
+                raise RuntimeError("Invalid storage snapshot")
+
+            kept = [
+                record
+                for record in records
+                if not should_delete(record)
+            ]
+
+            if len(kept) < len(records):
+                self._save_records_unlocked(kept)
+                shutil.copyfile(self.data_file, self.temp_file)
+                os.replace(self.temp_file, self.backup_file)
+
+            return len(records) - len(kept)
+
     def insert_record(
         self,
         record,

@@ -39,6 +39,30 @@ class QueryService:
         self.rebuild_indexes()
         return result
 
+    def insert_record_atomic(self, build_record):
+        operation = getattr(
+            self.backend,
+            "append_record_atomic",
+            None,
+        )
+
+        if not callable(operation):
+            raise RuntimeError(
+                "Backend does not support atomic record insertion"
+            )
+
+        def validated_builder(records):
+            record = build_record(records)
+            validate_record(record)
+            return record
+
+        result = operation(validated_builder)
+
+        # Rebuild only after the exclusive storage lock is released.
+        self.rebuild_indexes()
+
+        return result
+
     def get_all_records(self, limit=None):
         records = self.backend.get_all_records()
         return self.apply_limit(records, limit)
@@ -64,6 +88,22 @@ class QueryService:
         self.backend.delete_record(record_id)
         self.rebuild_indexes()
         return {"message": f"Record with id {record_id} deleted"}
+
+    def delete_records_atomic(self, should_delete):
+        operation = getattr(
+            self.backend,
+            "delete_records_atomic",
+            None,
+        )
+
+        if not callable(operation):
+            raise RuntimeError(
+                "Backend does not support atomic record deletion"
+            )
+
+        deleted = operation(should_delete)
+        self.rebuild_indexes()
+        return deleted
 
     def where(self, field_name, operator, field_value, limit=None):
         records = self.backend.get_all_records()

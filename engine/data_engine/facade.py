@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from engine.storage.json_backend import LocalJsonStorageBackend
 
 
 class DataEngineFacade:
@@ -25,40 +29,55 @@ class DataEngineFacade:
         self.root = root
         self.records_path = root / records_path
         self.index_dir = root / "data" / "indexes"
+        self._backend = None
 
     def connect(self) -> DataEngineFacade:
         self.records_path.parent.mkdir(parents=True, exist_ok=True)
         self.index_dir.mkdir(parents=True, exist_ok=True)
 
-        if not self.records_path.exists():
-            self._write_payload([])
+        if self._backend is None:
+            self._backend = LocalJsonStorageBackend(
+                str(self.records_path)
+            )
 
         return self
 
     def store(self, record: dict[str, Any]) -> None:
-        payload = self._read_payload()
-        records = self._records_from_payload(payload)
+        self.connect()
 
-        records.append(record)
+        with self._backend._exclusive_lock():
+            payload = self._read_payload()
+            records = self._records_from_payload(payload)
 
-        self._write_payload_from_records(payload, records)
-
-    def replace(self, record_id: str, record: dict[str, Any]) -> None:
-        payload = self._read_payload()
-        records = self._records_from_payload(payload)
-
-        replaced = False
-
-        for index, current in enumerate(records):
-            if str(current.get("record_id", current.get("id", ""))) == str(record_id):
-                records[index] = record
-                replaced = True
-                break
-
-        if not replaced:
             records.append(record)
 
-        self._write_payload_from_records(payload, records)
+            self._write_payload_from_records(payload, records)
+
+    def replace(self, record_id: str, record: dict[str, Any]) -> None:
+        self.connect()
+
+        with self._backend._exclusive_lock():
+            payload = self._read_payload()
+            records = self._records_from_payload(payload)
+
+            replaced = False
+
+            for index, current in enumerate(records):
+                if str(current.get("record_id", current.get("id", ""))) == str(record_id):
+                    records[index] = record
+                    replaced = True
+                    break
+
+            if not replaced:
+                if (
+                    record.get("source") == "intelligence"
+                    and record.get("category") == "memory"
+                ):
+                    raise KeyError("Saved memory no longer exists")
+
+                records.append(record)
+
+            self._write_payload_from_records(payload, records)
 
     def get(self, record_id: str) -> dict[str, Any] | None:
         payload = self._read_payload()
@@ -108,63 +127,117 @@ class DataEngineFacade:
         return results
 
     def update(self, record_id: str, changes: dict[str, Any]) -> None:
-        existing = self.get(record_id)
+        self.connect()
 
-        if existing is None:
+        with self._backend._exclusive_lock():
+
+            payload = self._read_payload()
+            records = self._records_from_payload(payload)
+
+            for index, current in enumerate(records):
+
+                current_id = str(
+                    current.get("record_id", current.get("id", ""))
+                )
+
+                if current_id != str(record_id):
+                    continue
+
+                records[index] = {
+                    **current,
+                    **changes,
+                }
+
+                self._write_payload_from_records(
+                    payload,
+                    records,
+                )
+
+                return
+
             raise KeyError(f"Record not found: {record_id}")
 
-        updated = {
-            **existing,
-            **changes,
-        }
-
-        self.replace(record_id, updated)
-
     def delete(self, record_id: str) -> None:
-        payload = self._read_payload()
-        records = self._records_from_payload(payload)
+        self.connect()
 
-        records = [
-            record
-            for record in records
-            if str(record.get("record_id", record.get("id", ""))) != str(record_id)
-        ]
+        with self._backend._exclusive_lock():
+            payload = self._read_payload()
+            records = self._records_from_payload(payload)
 
-        self._write_payload_from_records(payload, records)
+            records = [
+                record
+                for record in records
+                if str(record.get("record_id", record.get("id", ""))) != str(record_id)
+            ]
+
+            self._write_payload_from_records(payload, records)
 
     def rebuild_index(self, index_name: str) -> None:
-        if index_name != "memory":
-            return
+        self.connect()
 
-        payload = self._read_payload()
-        records = self._records_from_payload(payload)
+        with self._backend._exclusive_lock():
+            if index_name != "memory":
+                return
 
-        memory_records = [
-            record
-            for record in records
-            if record.get("source") == "intelligence"
-            and record.get("category") == "memory"
-        ]
+            payload = self._read_payload()
+            records = self._records_from_payload(payload)
 
-        index = {
-            "index_name": "memory",
-            "record_count": len(memory_records),
-            "records": [
-                {
-                    "record_id": record.get("record_id"),
-                    "data_type": record.get("data_type"),
-                    "metadata": record.get("metadata", {}),
-                    "value": record.get("value", {}),
-                }
-                for record in memory_records
-            ],
-        }
+            memory_records = [
+                record
+                for record in records
+                if record.get("source") == "intelligence"
+                and record.get("category") == "memory"
+            ]
 
-        self.index_dir.mkdir(parents=True, exist_ok=True)
-        (self.index_dir / "memory_index.json").write_text(
-            json.dumps(index, indent=2),
-            encoding="utf-8",
-        )
+            index = {
+                "index_name": "memory",
+                "record_count": len(memory_records),
+                "records": [
+                    {
+                        "record_id": record.get("record_id"),
+                        "data_type": record.get("data_type"),
+                        "metadata": record.get("metadata", {}),
+                        "value": record.get("value", {}),
+                    }
+                    for record in memory_records
+                ],
+            }
+
+            self.index_dir.mkdir(parents=True, exist_ok=True)
+            target = self.index_dir / "memory_index.json"
+
+            fd, temporary = tempfile.mkstemp(
+                prefix=".memory-index-",
+                dir=self.index_dir,
+            )
+
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+
+                    json.dump(
+                        index,
+                        handle,
+                        indent=2,
+                    )
+
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                os.replace(temporary, target)
+
+                directory = os.open(
+                    self.index_dir,
+                    os.O_RDONLY | os.O_DIRECTORY,
+                )
+
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
 
     def _read_payload(self) -> Any:
         self.connect()
@@ -180,11 +253,11 @@ class DataEngineFacade:
         return json.loads(text)
 
     def _write_payload(self, payload: Any) -> None:
-        self.records_path.parent.mkdir(parents=True, exist_ok=True)
-        self.records_path.write_text(
-            json.dumps(payload, indent=2),
-            encoding="utf-8",
-        )
+        # Callers must hold the existing backend storage lock.
+        if self._backend is None:
+            raise RuntimeError("Data Engine is not connected")
+
+        self._backend._save_records_unlocked(payload)
 
     def _records_from_payload(self, payload: Any) -> list[dict[str, Any]]:
         if isinstance(payload, list):

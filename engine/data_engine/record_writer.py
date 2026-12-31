@@ -150,33 +150,53 @@ class DataEngineRecordWriter:
             "record id."
         )
 
-    def _next_record_id(
+    def write_atomic(
         self,
-    ) -> int:
-        records = (
-            self.query_service
-            .get_all_records()
-        )
+        *,
+        source,
+        category,
+        data_type,
+        build_value,
+        unit,
+    ):
+        source = self._require_text(source, "source")
+        category = self._require_text(category, "category")
+        data_type = self._require_text(data_type, "data_type")
+        unit = self._require_text(unit, "unit")
+
+        def build_record(records):
+            value = build_value(records)
+
+            if value is None:
+                raise ValueError("value cannot be None")
+
+            record_id = self._next_record_id(records)
+
+            return DataRecord.create(
+                id=record_id,
+                source=source,
+                category=category,
+                data_type=data_type,
+                value=value,
+                unit=unit,
+            ).to_dict()
+
+        with _WRITE_LOCK:
+            return self.query_service.insert_record_atomic(
+                build_record
+            )
+
+    def _next_record_id(self, records=None) -> int:
+        if records is None:
+            records = self.query_service.get_all_records()
 
         ids = [
-            record.get(
-                "id"
-            )
+            record.get("id")
             for record in records
-            if isinstance(
-                record.get(
-                    "id"
-                ),
-                int,
-            )
+            if isinstance(record.get("id"), int)
         ]
 
-        if not ids:
-            return 1
-
-        return max(
-            ids
-        ) + 1
+        return max(ids, default=0) + 1
 
     @staticmethod
     def _require_text(

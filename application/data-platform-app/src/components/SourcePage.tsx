@@ -1,4 +1,6 @@
 import { BRAND } from "../config/brand";
+import ManageDataPage from "./ManageDataPage";
+import "./SourcePage.manage-data.css";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
@@ -26,14 +28,33 @@ type ConnectionResult = {
 };
 
 type SourcePageProps = {
+  manageDataOpen: boolean;
+  onOpenManageData: () => void;
+  onCloseManageData: () => void;
+  onLogin: () => void;
+  accountId: string | null;
+  accountStatus: string;
   onBack: () => void;
   onNext: (selectedFilePath: string, dataDriveFilePath: string) => void;
 };
 
-function SourcePage({ onBack, onNext }: SourcePageProps) {
+const PAGE_SIZE = 100;
+
+function SourcePage({
+  onBack,
+  onNext,
+  manageDataOpen,
+  onOpenManageData,
+  onCloseManageData,
+  onLogin,
+  accountId,
+  accountStatus
+}: SourcePageProps) {
   const [locations, setLocations] = useState<UserLocation[]>([]);
   const [activeLocationPath, setActiveLocationPath] = useState("");
   const [entries, setEntries] = useState<DirectoryEntry[]>([]);
+  const [showHidden, setShowHidden] = useState(false);
+  const [shownCount, setShownCount] = useState(PAGE_SIZE);
   const [selectedPath, setSelectedPath] = useState("");
   const [isConnected, setIsConnected] = useState(false);
   const [dataDriveFilePath, setDataDriveFilePath] = useState("");
@@ -62,6 +83,7 @@ function SourcePage({ onBack, onNext }: SourcePageProps) {
   async function loadDirectory(path: string) {
     try {
       setActiveLocationPath(path);
+      setShownCount(PAGE_SIZE);
 
       const directoryEntries = await invoke<DirectoryEntry[]>("read_directory", {
         path
@@ -173,15 +195,31 @@ function SourcePage({ onBack, onNext }: SourcePageProps) {
     return `${(size / 1024 / 1024).toFixed(1)} MB`;
   }
 
+  const visibleEntries = showHidden
+    ? entries
+    : entries.filter((entry) => !entry.name.startsWith("."));
+  const hiddenCount = entries.length - visibleEntries.length;
+
   return (
+    <>
     <main className="welcome-page">
       <section className="welcome-card source-card">
         <button type="button" className="back-button" onClick={onBack}>
           ← Back
         </button>
 
-        <header className="source-header">
-          <h1>Choose Files</h1>
+        <header className="source-header dw-source-header">
+          <div className="dw-source-heading">
+            <h1>Choose Files</h1>
+
+            <button
+              type="button"
+              className="dw-manage-data-trigger"
+              onClick={onOpenManageData}
+            >
+              Manage Data
+            </button>
+          </div>
           <p>Select files from your system and connect them to {BRAND.product}.</p>
         </header>
 
@@ -210,6 +248,15 @@ function SourcePage({ onBack, onNext }: SourcePageProps) {
             </button>
           </label>
         </section>
+
+        <label className="dw-show-hidden">
+          <input
+            type="checkbox"
+            checked={showHidden}
+            onChange={(event) => setShowHidden(event.target.checked)}
+          />
+          Show hidden files
+        </label>
 
         <section className="file-browser">
           <aside className="file-sidebar">
@@ -247,10 +294,14 @@ function SourcePage({ onBack, onNext }: SourcePageProps) {
               <span>Size</span>
             </div>
 
-            {entries.length === 0 ? (
-              <p className="empty-files">No readable files found here.</p>
+            {visibleEntries.length === 0 ? (
+              <p className="empty-files">
+                {hiddenCount > 0
+                  ? "This folder only has hidden files."
+                  : "No readable files found here."}
+              </p>
             ) : (
-              entries.slice(0, 100).map((entry) => (
+              visibleEntries.slice(0, shownCount).map((entry) => (
                 <button
                   key={entry.path}
                   type="button"
@@ -274,6 +325,18 @@ function SourcePage({ onBack, onNext }: SourcePageProps) {
                   <span>{formatSize(entry.size)}</span>
                 </button>
               ))
+            )}
+
+            {visibleEntries.length > shownCount && (
+              <button
+                type="button"
+                className="file-row"
+                onClick={() => setShownCount((count) => count + PAGE_SIZE)}
+              >
+                <span>
+                  Show more ({(visibleEntries.length - shownCount).toLocaleString()} left)
+                </span>
+              </button>
             )}
           </section>
         </section>
@@ -333,6 +396,15 @@ function SourcePage({ onBack, onNext }: SourcePageProps) {
         </section>
       </section>
     </main>
+    {manageDataOpen && (
+      <ManageDataPage
+        accountId={accountId}
+        accountStatus={accountStatus}
+        onLogin={onLogin}
+        onBack={onCloseManageData}
+      />
+    )}
+    </>
   );
 }
 

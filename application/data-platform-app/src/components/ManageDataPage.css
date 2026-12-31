@@ -1,0 +1,150 @@
+
+.dw-manage-dialog {
+  box-sizing: border-box;
+  width: 440px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  padding: 22px;
+  border: 1px solid #dce1e9;
+  border-radius: 12px;
+  background: white;
+  color: #101828;
+  font: inherit;
+  font-size: 13px;
+  overflow: auto;
+  box-shadow: 0 12px 32px rgba(15,23,42,.12);
+}
+
+.dw-manage-dialog::backdrop {
+  background: rgba(15,23,42,.32);
+}
+
+.dw-manage-header,
+.dw-manage-range,
+.dw-manage-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dw-manage-header {
+  margin-bottom: 18px;
+}
+
+.dw-manage-header h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: normal;
+}
+
+.dw-manage-close {
+  border: 0;
+  background: transparent;
+  font-size: 22px;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.dw-manage-range {
+  margin-bottom: 14px;
+}
+
+.dw-manage-range select {
+  font: inherit;
+  padding: 7px 10px;
+  border: 1px solid #dce1e9;
+  border-radius: 6px;
+  background: white;
+  color: inherit;
+}
+
+.dw-manage-options {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e7ef;
+  border-radius: 8px;
+}
+
+.dw-manage-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  cursor: pointer;
+}
+
+.dw-manage-option input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #2563eb;
+}
+
+.dw-manage-footer {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid #e2e7ef;
+  flex-wrap: wrap;
+}
+
+.dw-manage-footer span {
+  margin-right: auto;
+  color: #64748b;
+  font-size: 12px;
+}
+
+.dw-manage-primary,
+.dw-manage-secondary {
+  padding: 8px 15px;
+  min-height: 34px;
+  border-radius: 6px;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.dw-manage-primary {
+  background: #2563eb;
+  border: 1px solid #2563eb;
+  color: white;
+}
+
+.dw-manage-secondary {
+  background: white;
+  border: 1px solid #dce1e9;
+  color: #334155;
+}
+
+.dw-manage-primary:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.dw-manage-login {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 12px 0;
+}
+
+.dw-manage-login p,
+.dw-manage-status {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #64748b;
+}
+
+.dw-manage-dialog button:focus-visible,
+.dw-manage-dialog select:focus-visible,
+.dw-manage-dialog input:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
